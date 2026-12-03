@@ -8,6 +8,7 @@
 #include <linux/if_tun.h>
 #include <net/if.h>
 #include <net/if_arp.h>
+#include <nftables/libnftables.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
@@ -140,6 +141,20 @@ void require_command(const std::vector<std::string>& args) {
             message += args[i];
         }
         throw std::runtime_error(message + "), exit status " + std::to_string(status));
+    }
+}
+
+void require_nft(const std::string& commands) {
+    std::unique_ptr<nft_ctx, decltype(&nft_ctx_free)> context(
+        nft_ctx_new(NFT_CTX_DEFAULT), &nft_ctx_free);
+    if (!context) throw std::runtime_error("could not create libnftables context");
+    if (nft_ctx_buffer_error(context.get()) != 0) {
+        throw std::runtime_error("could not buffer libnftables errors");
+    }
+    if (nft_run_cmd_from_buffer(context.get(), commands.c_str()) != 0) {
+        const char* error = nft_ctx_get_error_buffer(context.get());
+        throw std::runtime_error(std::string("libnftables: ") +
+                                 (error && *error ? error : "command failed"));
     }
 }
 
@@ -487,27 +502,34 @@ public:
 
 private:
     void install_nft() {
-        require_command({"nft", "add", "table", "inet", filter_table_});
-        filter_table_created_ = true;
-        require_command({"nft", "add", "chain", "inet", filter_table_, "forward",
-                         "{", "type", "filter", "hook", "forward", "priority", "-10",
-                         ";", "policy", "accept", ";", "}"});
-        require_command({"nft", "add", "rule", "inet", filter_table_, "forward",
-                         "iifname", tun_name_, "ip", "saddr", "!=", config_.network_cidr(),
-                         "drop"});
-        require_command({"nft", "add", "rule", "inet", filter_table_, "forward",
-                         "iifname", tun_name_, "oifname", uplink_, "accept"});
-        require_command({"nft", "add", "rule", "inet", filter_table_, "forward",
-                         "iifname", uplink_, "oifname", tun_name_,
-                         "ct", "state", "established,related", "accept"});
-        require_command({"nft", "add", "table", "ip", nat_table_});
-        nat_table_created_ = true;
-        require_command({"nft", "add", "chain", "ip", nat_table_, "postrouting",
-                         "{", "type", "nat", "hook", "postrouting", "priority", "srcnat",
-                         ";", "policy", "accept", ";", "}"});
-        require_command({"nft", "add", "rule", "ip", nat_table_, "postrouting",
-                         "oifname", uplink_, "ip", "saddr", config_.network_cidr(),
-                         "masquerade"});
+        const std::string tun = "\"" + tun_name_ + "\"";
+        const std::string uplink = "\"" + uplink_ + "\"";
+        const std::string network = config_.network_cidr();
+        require_nft(
+            "create table inet " + filter_table_ + "\n"
+            "add chain inet " + filter_table_ +
+                " forward { type filter hook forward priority -10; policy accept; }\n"
+            "add rule inet " + filter_table_ + " forward iifname " + tun +
+                " ip saddr != " + network + " drop\n"
+            "add rule inet " + filter_table_ + " forward iifname " + tun +
+                " oifname " + uplink + " accept\n"
+            "add rule inet " + filter_table_ + " forward iifname " + uplink +
+                " oifname " + tun + " ct state established,related accept\n"
+            "create table ip " + nat_table_ + "\n"
+            "add chain ip " + nat_table_ +
+                " postrouting { type nat hook postrouting priority srcnat; policy accept; }\n"
+            "add rule ip " + nat_table_ + " postrouting oifname " + uplink +
+                " ip saddr " + network + " masquerade\n");
+        tables_created_ = true;
+    }
+
+    void remove_nft_table(const std::string& family, const std::string& table) noexcept {
+        try {
+            require_nft("delete table " + family + " " + table + "\n");
+        } catch (const std::exception& error) {
+            std::cerr << "warning: failed to remove nftables table " << family << " "
+                      << table << ": " << error.what() << '\n';
+        }
     }
 
     void cleanup() noexcept {
@@ -515,13 +537,10 @@ private:
             close(tun_fd_);
             tun_fd_ = -1;
         }
-        if (filter_table_created_) {
-            run_command_noexcept({"nft", "delete", "table", "inet", filter_table_});
-            filter_table_created_ = false;
-        }
-        if (nat_table_created_) {
-            run_command_noexcept({"nft", "delete", "table", "ip", nat_table_});
-            nat_table_created_ = false;
+        if (tables_created_) {
+            remove_nft_table("inet", filter_table_);
+            remove_nft_table("ip", nat_table_);
+            tables_created_ = false;
         }
         if (tun_created_) {
             run_command_noexcept({"ip", "link", "delete", "dev", tun_name_});
@@ -538,8 +557,7 @@ private:
     int tun_fd_{-1};
     std::unique_ptr<ForwardingState> forwarding_;
     bool tun_created_{false};
-    bool filter_table_created_{false};
-    bool nat_table_created_{false};
+    bool tables_created_{false};
 };
 
 std::optional<DhcpPacketView> parse_dhcp(

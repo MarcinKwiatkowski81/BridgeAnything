@@ -5,8 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(NFTABLES REQUIRED IMPORTED_TARGET libnftables)
+
 add_executable(bridgeanything src/main.cpp)
 target_include_directories(bridgeanything PRIVATE include)
+target_link_libraries(bridgeanything PRIVATE PkgConfig::NFTABLES)
 target_compile_options(bridgeanything PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 
 include(CTest)

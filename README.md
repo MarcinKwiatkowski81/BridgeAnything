@@ -12,16 +12,18 @@ three modes:
 * `nat`: an isolated configurable IPv4 subnet with a small DHCP server and
   kernel forwarding/masquerading through the selected uplink.
 
-The implementation uses Linux `AF_PACKET`, TAP devices, `epoll`, and (for NAT)
-TUN, `ip`, and `nft`. Direct mode creates persistent TAPs for guest interfaces.
+The implementation uses Linux `AF_PACKET`, TAP devices, `epoll`, `ip`, and (for
+NAT) TUN and libnftables. Direct mode creates persistent TAPs for guest interfaces.
 In GNS3 bridge mode, one daemon-owned TAP is attached to an existing Linux
 bridge and frames are exchanged through its TAP file descriptor. It does not
 configure NetworkManager or modify the uplink's addresses.
 
 ## Build
 
-Requirements: Linux, CMake 3.20+, a C++20 compiler, `iproute2`; NAT mode also
-requires `nftables`.
+Requirements: Linux, CMake 3.20+, a C++20 compiler, pkg-config, libnftables
+development headers and library (e.g. `libnftables-dev` on Debian/Ubuntu), and
+`iproute2` at runtime. The `nft` executable is not required by the daemon;
+the optional NAT namespace integration test uses it to inspect the rules.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
