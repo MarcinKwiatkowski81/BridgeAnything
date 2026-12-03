@@ -1,7 +1,7 @@
 # BridgeAnything
 
 BridgeAnything is a Linux C++20 packet forwarder for QEMU TAP interfaces. It has
-three modes:
+four modes:
 
 * `wifi-l2`: MAC translation for an uplink in Wi-Fi station mode. Guests use the
   upstream LAN's DHCP server; the daemon learns IPv4/ARP mappings and rewrites
@@ -11,9 +11,12 @@ three modes:
   on the uplink.
 * `nat`: an isolated configurable IPv4 subnet with a small DHCP server and
   kernel forwarding/masquerading through the selected uplink.
+* `routed`: an IPv4 subnet forwarded through the uplink without NAT, with
+  optional DHCP and support for statically configured guests.
 
 The implementation uses Linux `AF_PACKET`, TAP devices, `epoll`, rtnetlink, and
-(for NAT) TUN and libnftables. Direct mode creates persistent TAPs for guest interfaces.
+(for NAT and routed mode) TUN and libnftables. Direct mode creates persistent TAPs
+for guest interfaces.
 In GNS3 bridge mode, one daemon-owned TAP is attached to an existing Linux
 bridge and frames are exchanged through its TAP file descriptor. It does not
 configure NetworkManager or modify the uplink's addresses.
@@ -31,6 +34,124 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 sudo cmake --install build
 ```
+
+The installed systemd unit is placed under
+`<install-prefix>/<libdir>/systemd/system`. If using a custom install prefix,
+ensure systemd searches that directory and its standard executable search path
+contains the installed `bridgeanything` binary; otherwise adjust the unit.
+
+## Configuration and systemd service
+
+The daemon can load an explicitly specified INI-style file:
+
+```ini
+[bridgeanything]
+mode = nat
+uplink = wlp2s0
+bridge = br0
+tap = ba0
+nat-network = 192.168.42.0/24
+nat-dns = 9.9.9.9
+```
+
+```sh
+sudo bridgeanything --config /etc/bridgeanything/lab.conf
+```
+
+For a single connection, `[bridgeanything]` is optional. Use one `key = value`
+per line; whitespace around keys and values is ignored. Blank
+lines and lines starting with `#` or `;` are ignored. Values are literal: quotes
+and inline comments are not interpreted. Supported keys match the long command
+line options: `mode`, `uplink`, `bridge`, `tap`, `tap-owner`, `nat-network`,
+`nat-dns`, `routed-network`, `routed-dns`, and `routed-dhcp`. Repeat `tap` for
+multiple direct TAPs. Other duplicate keys, unknown keys, empty values, and
+malformed lines are errors.
+
+Command-line options override file values regardless of their position relative
+to `--config`; any command-line `--tap` options replace the entire file TAP
+list. Values not overridden remain in effect and the combined configuration
+must satisfy the normal mode and bridge restrictions. There is no implicit
+configuration file or automatic reload.
+
+### Multiple Linux bridges
+
+Use one `[bridge NAME]` section per Linux bridge. All sections run in one
+process, with their own uplink, mode, bridge-facing TAP and, for NAT or routed
+mode, subnet and DHCP settings:
+
+```ini
+[bridge gns3-a]
+mode = wifi-l2
+uplink = wlp2s0
+bridge = br-gns3-a
+tap = ba0
+group = lab
+
+[bridge gns3-b]
+mode = ethernet
+uplink = enp3s0
+bridge = br-gns3-b
+tap = ba1
+group = lab
+
+[bridge isolated]
+mode = nat
+uplink = wlp2s0
+bridge = br-gns3-c
+tap = ba2
+nat-network = 192.168.42.0/24
+nat-dns = 9.9.9.9
+```
+
+Each named section requires an existing, up Linux bridge and exactly one
+daemon-owned TAP. Names must be unique, bridge/TAP interface names must not
+overlap across sections or with any configured uplink, and there may be at most
+99 sections. Section and group names are 1 to 15 ASCII letters, digits, `_`, `-`
+or `.`. Named sections cannot be mixed with flat or `[bridgeanything]`
+settings. NAT and routed subnets in the same process must not overlap.
+
+Bridges sharing the same optional `group` form one L2 domain via additional
+daemon-owned TAP ports; frames are flooded between member bridges. A bridge
+without a group, or in a different group, is not connected through these group
+ports. This does **not** prevent connections through uplinks or other external
+paths. A group can contain any combination of modes, including NAT and routed.
+
+**Important:** Grouping bridges with active uplinks can create network loops or
+join otherwise separate LANs. Group forwarding does not provide spanning tree
+or loop prevention. NAT/routed members and upstream networks can also introduce
+multiple DHCP servers on the same L2 domain. The operator must arrange a
+loop-free topology and coordinate DHCP, addressing and routing.
+
+When a file contains multiple named sections, use `--section NAME` with any
+CLI overrides, for example:
+
+```sh
+sudo bridgeanything --config /etc/bridgeanything/lab.conf \
+  --section isolated --nat-dns 1.1.1.1
+```
+
+`--section` selects the section to override; it does **not** select which
+sections run. With a single named section, overrides need no `--section`.
+
+For supervision, the installed `bridgeanything@.service` runs an instance in
+the foreground and sends its output to the journal. Place the configuration for
+instance `lab` at `/etc/bridgeanything/lab.conf`, ensure the uplink and Linux
+bridge exist, and run:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now bridgeanything@lab.service
+sudo systemctl status bridgeanything@lab.service
+journalctl -u bridgeanything@lab.service
+sudo systemctl stop bridgeanything@lab.service
+```
+
+The service restarts on failure. `network-online.target` does not create a GNS3
+bridge or guarantee that a particular Wi-Fi connection is ready; configure
+those dependencies separately. The unit uses `Type=exec`, so systemd considers
+the process started after `exec`, not after network initialization. The process
+handles SIGTERM for normal cleanup. Use systemd for background operation rather
+than running a double-fork daemon.
 
 ## QEMU
 
@@ -134,8 +255,52 @@ creates per-process nftables forwarding/masquerade tables, then removes those
 tables and restores the previous forwarding value on normal shutdown. Existing
 firewall policies may still reject forwarding; review the host's nftables rules
 before use. Ensure the selected subnet does not overlap another host or VPN network.
-Avoid running multiple NAT instances concurrently because IPv4 forwarding is a
-host-wide setting.
+Multiple NAT or routed sections in one daemon share forwarding-state management.
+Avoid running separate NAT or routed daemon processes concurrently because IPv4
+forwarding is a network-namespace-wide setting.
+
+### Routed IPv4 without NAT
+
+`routed` uses a separate guest subnet and forwards packets without changing
+their IP addresses or ports. For example, with an existing GNS3 bridge:
+
+```sh
+sudo bridgeanything --mode routed --uplink wlp2s0 --bridge br0 --tap ba0 \
+  --routed-network 10.77.0.0/24 --routed-dns 9.9.9.9 --routed-dhcp on
+```
+
+The equivalent named section uses `mode = routed`, `routed-network`,
+`routed-dns`, and `routed-dhcp = on` or `off`. DHCP defaults to `on`; set it to
+`off` to configure guest addresses manually or use another DHCP server. The
+network and DNS defaults and subnet restrictions are the same as in NAT mode.
+The first usable address is the guest gateway; DHCP uses the pool described
+above. When DHCP is enabled, assign static addresses **outside** its pool: the
+daemon does not detect conflicts with statically assigned addresses. With DHCP
+off, `routed-dns` is not advertised, so configure DNS on guests as needed.
+
+Guests need an address and prefix in the routed subnet and a default gateway
+of `10.77.0.1` in this example. The upstream router (or each upstream host)
+must have a route to that subnet **via this host's uplink IPv4 address**. For
+example, if the host's uplink address is `192.0.2.10`, on a Linux upstream
+router configure:
+
+```sh
+ip route add 10.77.0.0/24 via 192.0.2.10
+```
+
+Use the real host address and network for your deployment. Without the return
+route, upstream replies and inbound connections will not reach the guests.
+Choose a guest subnet that does not overlap the host's uplink, VPN, or other
+routes. Some Wi-Fi networks reject guest source IP addresses or do not permit
+the required upstream route.
+
+The daemon enables IPv4 forwarding and creates forwarding rules for the
+selected uplink, but does not create an upstream route or change existing
+firewall policies. Other host firewall chains can still block traffic; review
+them before enabling inbound access. Routed mode accepts static guest addresses
+within the configured subnet and is not an IP-spoofing or tenant-isolation
+mechanism. The daemon discovers unknown static guests using ARP and buffers a
+limited number of packets briefly while resolving them.
 
 ## Operational requirements and limitations
 
@@ -145,11 +310,10 @@ host-wide setting.
   ownership of one.
 * Wi-Fi mode currently supports IPv4/ARP MAC translation and best-effort IPv6
   address demultiplexing. It does not provide DHCP itself.
-* NAT mode currently supports IPv4 only. It depends on the kernel routing and
-  conntrack/NAT implementation and does not implement a user-space NAPT engine.
-* Link-health monitoring, automatic failover, configuration files, privilege
-  separation, a systemd unit, and integration tests against real Wi-Fi/AP
-  combinations are not included yet.
+* NAT and routed modes currently support IPv4 only. They depend on kernel
+  routing; NAT also depends on conntrack and does not implement user-space NAPT.
+* Link-health monitoring, automatic failover, privilege separation, and
+  integration tests against real Wi-Fi/AP combinations are not included yet.
 * Standard Wi-Fi station mode cannot provide arbitrary transparent Ethernet
   bridging. AP client isolation, DHCP policies, multicast filtering, and router
   behavior can further limit MAC-translation mode.

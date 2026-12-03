@@ -1,0 +1,14 @@
+[Unit]
+Description=BridgeAnything network bridge (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=bridgeanything --config /etc/bridgeanything/%i.conf
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

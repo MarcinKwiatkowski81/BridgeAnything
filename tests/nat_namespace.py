@@ -103,12 +103,18 @@ def receive_udp(sock, source, destination, destination_port):
     raise AssertionError(f"UDP packet {source} -> {destination}:{destination_port} not received")
 
 
-def run_case(binary, network, dns, expected_first, env):
+def run_case(binary, network, dns, expected_first, env, config=None, override_nat=False,
+             override_ports=True):
     net = ipaddress.IPv4Network(network)
     gateway = str(net.network_address + 1)
-    args = [binary, "--mode", "nat", "--uplink", "up0", "--bridge", "batestbr0",
-            "--tap", "ba0"]
-    if network != "10.77.0.0/24":
+    if config:
+        args = [binary, "--config", config]
+        if override_ports:
+            args += ["--uplink", "up0", "--tap", "ba0"]
+    else:
+        args = [binary, "--mode", "nat", "--uplink", "up0", "--bridge", "batestbr0",
+                "--tap", "ba0"]
+    if (config and override_nat) or (not config and network != "10.77.0.0/24"):
         args += ["--nat-network", network, "--nat-dns", dns]
     process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                text=True, env=env)
@@ -358,8 +364,19 @@ def child(binary):
     with tempfile.TemporaryDirectory() as path:
         env = dict(os.environ, PATH=path)
         run_case(binary, "10.77.0.0/24", "1.1.1.1", "10.77.0.10", env)
-        run_case(binary, "192.168.40.0/27", "9.9.9.9", "192.168.40.10", env)
-        run_case(binary, "192.168.44.0/30", "8.8.4.4", "192.168.44.2", env)
+        config = os.path.join(path, "bridge.conf")
+        with open(config, "w", encoding="utf-8") as file:
+            file.write("[bridgeanything]\nmode=nat\nuplink=up0\nbridge=batestbr0\n"
+                       "tap=ba0\nnat-network=192.168.40.0/27\nnat-dns=9.9.9.9\n")
+        run_case(binary, "192.168.40.0/27", "9.9.9.9", "192.168.40.10",
+                 env, config, override_ports=False)
+        with open(config, "w", encoding="utf-8") as file:
+            file.write("[bridgeanything]\nmode=nat\nuplink=bad0\nbridge=batestbr0\n"
+                       "tap=old0\ntap=old1\nnat-network=192.168.40.0/27\n"
+                       "nat-dns=9.9.9.9\n")
+        run_case(binary, "192.168.40.0/27", "9.9.9.9", "192.168.40.10", env, config)
+        run_case(binary, "192.168.44.0/30", "8.8.4.4", "192.168.44.2",
+                 env, config, override_nat=True)
         test_table_collision(binary, env)
         test_tun_collision(binary, env)
         test_direct_tap(binary, env)

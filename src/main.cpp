@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -32,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -44,19 +47,29 @@ namespace {
 constexpr ba::MacAddress virtual_gateway_mac{0x02, 0x42, 0x41, 0x00, 0x00, 0x01};
 constexpr std::uint32_t nat_broadcast_ip = 0xffffffffU;
 constexpr std::size_t max_frame_size = 65536;
+constexpr std::size_t max_packets_per_event = 64;
 constexpr std::size_t max_ip_entries = 65536;
+constexpr std::size_t max_pending_destinations = 128;
+constexpr std::size_t max_pending_packets_per_destination = 4;
 constexpr auto entry_lifetime = std::chrono::minutes(10);
 constexpr auto dhcp_lease_lifetime = std::chrono::hours(12);
+constexpr auto neighbor_timeout = std::chrono::seconds(5);
 
-enum class Mode { wifi_l2, ethernet_l2, nat };
+enum class Mode { wifi_l2, ethernet_l2, nat, routed };
+
+bool ip_mode(Mode mode) { return mode == Mode::nat || mode == Mode::routed; }
 
 struct Options {
+    std::string name;
+    std::optional<std::string> group;
+    ba::MacAddress gateway_mac{virtual_gateway_mac};
     Mode mode{Mode::wifi_l2};
     std::string uplink;
     std::optional<std::string> bridge;
     std::vector<std::string> taps;
     std::optional<uid_t> tap_owner;
-    ba::NatConfig nat{ba::make_nat_config("10.77.0.0/24", "1.1.1.1")};
+    ba::NatConfig subnet{ba::make_nat_config("10.77.0.0/24", "1.1.1.1")};
+    bool routed_dhcp{true};
 };
 
 struct Guest {
@@ -312,68 +325,190 @@ void set_ipv4_address(unsigned int ifindex, const ba::NatConfig& config,
 
 void print_usage(const char* program) {
     std::cout
-        << "Usage: " << program << " --mode wifi-l2|ethernet|nat --uplink IFACE"
-        << " (--tap IFACE [--tap IFACE ...] | --bridge BRIDGE --tap BRIDGE_TAP)"
-        << " [--tap-owner UID]\n"
+        << "Usage: " << program << " [--config FILE] [--section NAME] [--mode wifi-l2|ethernet|nat|routed]"
+        << " [--uplink IFACE] [--tap IFACE ...] [--bridge BRIDGE] [--tap-owner UID]\n"
+        << "  --config   Load settings from a config file (CLI options override it)\n"
+        << "  --section  Apply CLI overrides to a named bridge section; all sections run\n"
         << "  wifi-l2    MAC/IPv4 translation for a Wi-Fi client interface\n"
         << "  ethernet   Transparent Ethernet frame switching\n"
         << "  nat        IPv4 DHCP + kernel routing/NAT over an uplink\n"
+        << "  routed     IPv4 routing without NAT; upstream return route required\n"
         << "  --bridge   Add one daemon TAP port to an existing Linux bridge\n"
         << "  --nat-network CIDR  NAT IPv4 network (default: 10.77.0.0/24)\n"
-        << "  --nat-dns IP        DHCP DNS server (default: 1.1.1.1)\n";
+        << "  --nat-dns IP        DHCP DNS server (default: 1.1.1.1)\n"
+        << "  --routed-network CIDR  Routed IPv4 network (default: 10.77.0.0/24)\n"
+        << "  --routed-dns IP        DHCP DNS server (default: 1.1.1.1)\n"
+        << "  --routed-dhcp on|off   Enable DHCP (default: on)\n";
 }
 
-Options parse_options(int argc, char** argv) {
-    Options options;
+struct RawOptions {
+    std::optional<std::string> mode;
+    std::optional<std::string> uplink;
+    std::optional<std::string> bridge;
+    std::vector<std::string> taps;
+    std::optional<std::string> tap_owner;
     std::optional<std::string> nat_network;
     std::optional<std::string> nat_dns;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto value = [&]() -> std::string {
-            if (++i >= argc) {
-                throw std::runtime_error("missing value after " + arg);
+    std::optional<std::string> routed_network;
+    std::optional<std::string> routed_dns;
+    std::optional<std::string> routed_dhcp;
+    std::optional<std::string> group;
+};
+
+struct NamedRawOptions {
+    std::string name;
+    RawOptions options;
+};
+
+struct ConfigFile {
+    RawOptions legacy;
+    std::vector<NamedRawOptions> sections;
+};
+
+std::string trim_config(std::string_view text) {
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto first = text.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) return {};
+    return std::string(text.substr(first, text.find_last_not_of(whitespace) - first + 1));
+}
+
+void set_raw_option(RawOptions& options, std::string_view key, const std::string& value,
+                    bool reject_duplicate) {
+    if (value.empty()) throw std::runtime_error("empty value for " + std::string(key));
+    if (key == "tap") {
+        options.taps.push_back(value);
+        return;
+    }
+    std::optional<std::string>* target = nullptr;
+    if (key == "mode") target = &options.mode;
+    else if (key == "uplink") target = &options.uplink;
+    else if (key == "bridge") target = &options.bridge;
+    else if (key == "tap-owner") target = &options.tap_owner;
+    else if (key == "nat-network") target = &options.nat_network;
+    else if (key == "nat-dns") target = &options.nat_dns;
+    else if (key == "routed-network") target = &options.routed_network;
+    else if (key == "routed-dns") target = &options.routed_dns;
+    else if (key == "routed-dhcp") target = &options.routed_dhcp;
+    else if (key == "group") target = &options.group;
+    else throw std::runtime_error("unknown option: " + std::string(key));
+    if (reject_duplicate && target->has_value()) {
+        throw std::runtime_error("duplicate option: " + std::string(key));
+    }
+    *target = value;
+}
+
+ConfigFile read_config(const std::string& path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open config file: " + path);
+    ConfigFile config;
+    RawOptions* current = &config.legacy;
+    std::string line;
+    std::size_t line_number = 0;
+    bool section_seen = false;
+    bool legacy_used = false;
+    while (std::getline(input, line)) {
+        ++line_number;
+        const auto text = trim_config(line);
+        if (text.empty() || text[0] == '#' || text[0] == ';') continue;
+        try {
+            if (text[0] == '[') {
+                if (text == "[bridgeanything]") {
+                    if (section_seen || !config.sections.empty()) {
+                        throw std::runtime_error("cannot mix or repeat config sections");
+                    }
+                    section_seen = true;
+                    continue;
+                }
+                constexpr std::string_view prefix = "[bridge ";
+                if (!std::string_view(text).starts_with(prefix) || text.back() != ']') {
+                    throw std::runtime_error("expected [bridge NAME] or [bridgeanything] section");
+                }
+                if (section_seen || legacy_used) {
+                    throw std::runtime_error("cannot mix legacy and named bridge sections");
+                }
+                const std::string name = trim_config(std::string_view(text).substr(
+                    prefix.size(), text.size() - prefix.size() - 1));
+                if (!valid_ifname(name)) throw std::runtime_error("invalid bridge section name");
+                if (std::any_of(config.sections.begin(), config.sections.end(),
+                                [&](const auto& section) { return section.name == name; })) {
+                    throw std::runtime_error("duplicate bridge section: " + name);
+                }
+                config.sections.push_back({name, {}});
+                current = &config.sections.back().options;
+                continue;
             }
-            return argv[i];
-        };
-        if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
-            std::exit(0);
-        } else if (arg == "--mode") {
-            const auto mode = value();
-            if (mode == "wifi-l2") options.mode = Mode::wifi_l2;
-            else if (mode == "ethernet") options.mode = Mode::ethernet_l2;
-            else if (mode == "nat") options.mode = Mode::nat;
-            else throw std::runtime_error("unsupported mode: " + mode);
-        } else if (arg == "--uplink") {
-            options.uplink = value();
-        } else if (arg == "--bridge") {
-            options.bridge = value();
-        } else if (arg == "--tap") {
-            options.taps.push_back(value());
-        } else if (arg == "--nat-network") {
-            nat_network = value();
-        } else if (arg == "--nat-dns") {
-            nat_dns = value();
-        } else if (arg == "--tap-owner") {
-            const auto text = value();
-            std::size_t consumed = 0;
-            const auto uid = std::stoul(text, &consumed, 10);
-            if (consumed != text.size() || uid > std::numeric_limits<uid_t>::max()) {
-                throw std::runtime_error("invalid UID: " + text);
-            }
-            options.tap_owner = static_cast<uid_t>(uid);
-        } else {
-            throw std::runtime_error("unknown option: " + arg);
+            const auto equals = text.find('=');
+            if (equals == std::string::npos) throw std::runtime_error("expected key=value");
+            if (config.sections.empty()) legacy_used = true;
+            set_raw_option(*current, trim_config(std::string_view(text).substr(0, equals)),
+                           trim_config(std::string_view(text).substr(equals + 1)), true);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(path + ":" + std::to_string(line_number) + ": " +
+                                     error.what());
         }
+    }
+    if (input.bad()) throw std::runtime_error("failed reading config file: " + path);
+    return config;
+}
+
+void apply_cli_options(RawOptions& raw, RawOptions cli) {
+    if (cli.mode) raw.mode = std::move(cli.mode);
+    if (cli.uplink) raw.uplink = std::move(cli.uplink);
+    if (cli.bridge) raw.bridge = std::move(cli.bridge);
+    if (!cli.taps.empty()) raw.taps = std::move(cli.taps);
+    if (cli.tap_owner) raw.tap_owner = std::move(cli.tap_owner);
+    if (cli.nat_network) raw.nat_network = std::move(cli.nat_network);
+    if (cli.nat_dns) raw.nat_dns = std::move(cli.nat_dns);
+    if (cli.routed_network) raw.routed_network = std::move(cli.routed_network);
+    if (cli.routed_dns) raw.routed_dns = std::move(cli.routed_dns);
+    if (cli.routed_dhcp) raw.routed_dhcp = std::move(cli.routed_dhcp);
+}
+
+Options make_options(RawOptions raw) {
+    Options options;
+    options.group = std::move(raw.group);
+    if (options.group && !valid_ifname(*options.group)) {
+        throw std::runtime_error("invalid L2 group name: " + *options.group);
+    }
+    if (raw.mode) {
+        if (*raw.mode == "wifi-l2") options.mode = Mode::wifi_l2;
+        else if (*raw.mode == "ethernet") options.mode = Mode::ethernet_l2;
+        else if (*raw.mode == "nat") options.mode = Mode::nat;
+        else if (*raw.mode == "routed") options.mode = Mode::routed;
+        else throw std::runtime_error("unsupported mode: " + *raw.mode);
+    }
+    if (raw.uplink) options.uplink = std::move(*raw.uplink);
+    options.bridge = std::move(raw.bridge);
+    options.taps = std::move(raw.taps);
+    if (raw.tap_owner) {
+        uid_t uid{};
+        const auto& text = *raw.tap_owner;
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), uid);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+            throw std::runtime_error("invalid UID: " + text);
+        }
+        options.tap_owner = uid;
     }
     if (options.uplink.empty()) {
         throw std::runtime_error("--uplink is required");
     }
-    if ((nat_network || nat_dns) && options.mode != Mode::nat) {
+    if ((raw.nat_network || raw.nat_dns) && options.mode != Mode::nat) {
         throw std::runtime_error("--nat-network and --nat-dns require --mode nat");
     }
-    options.nat = ba::make_nat_config(nat_network.value_or("10.77.0.0/24"),
-                                      nat_dns.value_or("1.1.1.1"));
+    if ((raw.routed_network || raw.routed_dns || raw.routed_dhcp) &&
+        options.mode != Mode::routed) {
+        throw std::runtime_error("--routed-network, --routed-dns and --routed-dhcp require --mode routed");
+    }
+    if (raw.routed_dhcp) {
+        if (*raw.routed_dhcp == "on") options.routed_dhcp = true;
+        else if (*raw.routed_dhcp == "off") options.routed_dhcp = false;
+        else throw std::runtime_error("--routed-dhcp must be on or off");
+    }
+    options.subnet = options.mode == Mode::routed
+        ? ba::make_nat_config(raw.routed_network.value_or("10.77.0.0/24"),
+                              raw.routed_dns.value_or("1.1.1.1"), "routed")
+        : ba::make_nat_config(raw.nat_network.value_or("10.77.0.0/24"),
+                              raw.nat_dns.value_or("1.1.1.1"));
     if (!valid_ifname(options.uplink)) {
         throw std::runtime_error("invalid uplink interface name");
     }
@@ -402,6 +537,93 @@ Options parse_options(int argc, char** argv) {
         throw std::runtime_error("duplicate TAP interface");
     }
     return options;
+}
+
+std::vector<Options> parse_options(int argc, char** argv) {
+    RawOptions cli;
+    std::optional<std::string> config_path;
+    std::optional<std::string> selected_section;
+    bool has_overrides = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto value = [&]() -> std::string {
+            if (++i >= argc) throw std::runtime_error("missing value after " + arg);
+            return argv[i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            std::exit(0);
+        } else if (arg == "--config") {
+            if (config_path) throw std::runtime_error("--config may only be specified once");
+            config_path = value();
+        } else if (arg == "--section") {
+            if (selected_section) throw std::runtime_error("--section may only be specified once");
+            selected_section = value();
+        } else if (arg == "--mode" || arg == "--uplink" || arg == "--bridge" ||
+                   arg == "--tap" || arg == "--nat-network" || arg == "--nat-dns" ||
+                   arg == "--routed-network" || arg == "--routed-dns" ||
+                   arg == "--routed-dhcp" ||
+                   arg == "--tap-owner") {
+            set_raw_option(cli, std::string_view(arg).substr(2), value(), false);
+            has_overrides = true;
+        } else {
+            throw std::runtime_error("unknown option: " + arg);
+        }
+    }
+    ConfigFile config = config_path ? read_config(*config_path) : ConfigFile{};
+    std::vector<Options> result;
+    if (config.sections.empty()) {
+        if (selected_section) throw std::runtime_error("--section requires named bridge sections");
+        apply_cli_options(config.legacy, std::move(cli));
+        auto options = make_options(std::move(config.legacy));
+        if (options.group) throw std::runtime_error("group requires named bridge sections");
+        result.push_back(std::move(options));
+    } else {
+        if (config.sections.size() > 99) throw std::runtime_error("at most 99 bridge sections");
+        if (has_overrides && !selected_section && config.sections.size() > 1) {
+            throw std::runtime_error("CLI overrides require --section for multiple bridges");
+        }
+        bool selected = !selected_section;
+        for (auto& section : config.sections) {
+            if ((selected_section && section.name == *selected_section) ||
+                (!selected_section && config.sections.size() == 1)) {
+                apply_cli_options(section.options, cli);
+                selected = true;
+            }
+            auto options = make_options(std::move(section.options));
+            if (!options.bridge) {
+                throw std::runtime_error("bridge section " + section.name + " requires bridge");
+            }
+            options.name = section.name;
+            result.push_back(std::move(options));
+        }
+        if (!selected) throw std::runtime_error("unknown bridge section: " + *selected_section);
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            for (std::size_t j = 0; j < i; ++j) {
+                if (result[i].bridge == result[j].bridge ||
+                    result[i].taps.front() == result[j].taps.front() ||
+                    result[i].taps.front() == *result[j].bridge ||
+                    result[j].taps.front() == *result[i].bridge) {
+                    throw std::runtime_error("bridge and TAP names must be unique across sections");
+                }
+                if (result[i].uplink == result[j].taps.front() ||
+                    result[j].uplink == result[i].taps.front() ||
+                    result[i].uplink == *result[j].bridge ||
+                    result[j].uplink == *result[i].bridge) {
+                    throw std::runtime_error("uplinks cannot be configured bridge or TAP ports");
+                }
+                if (ip_mode(result[i].mode) && ip_mode(result[j].mode) &&
+                    ((result[i].subnet.network & result[j].subnet.mask) == result[j].subnet.network ||
+                     (result[j].subnet.network & result[i].subnet.mask) == result[i].subnet.network)) {
+                    if (result[i].mode == Mode::nat && result[j].mode == Mode::nat) {
+                        throw std::runtime_error("NAT networks must not overlap between sections");
+                    }
+                    throw std::runtime_error("NAT/routed networks must not overlap between sections");
+                }
+            }
+        }
+    }
+    return result;
 }
 
 struct BridgeTap {
@@ -595,6 +817,9 @@ public:
                 std::cerr << "warning: could not restore net.ipv4.ip_forward\n";
             }
             close(fd);
+        } else {
+            std::cerr << "warning: could not open net.ipv4.ip_forward for restoration: "
+                      << std::strerror(errno) << '\n';
         }
     }
 
@@ -606,17 +831,22 @@ private:
     bool changed_{false};
 };
 
-class NatResources {
+class IpResources {
 public:
-    NatResources(const std::string& uplink, const ba::NatConfig& config)
-        : uplink_(uplink), config_(config) {
-        const auto suffix = std::to_string(static_cast<unsigned long>(getpid()));
+    IpResources(const std::string& uplink, const ba::NatConfig& config, std::size_t index,
+                 std::shared_ptr<ForwardingState> forwarding, bool masquerade)
+        : uplink_(uplink), config_(config), masquerade_(masquerade),
+          tun_name_("ba" + std::to_string(static_cast<unsigned long>(getpid())) +
+                    (index == 0 ? "" : "x" + std::to_string(index))),
+          forwarding_(std::move(forwarding)) {
+        const auto suffix = std::to_string(static_cast<unsigned long>(getpid())) +
+                            (index == 0 ? "" : "_" + std::to_string(index));
         filter_table_ = "ba_fwd_" + suffix;
         nat_table_ = "ba_nat_" + suffix;
-        forwarding_ = std::make_unique<ForwardingState>();
         try {
             if (if_nametoindex(tun_name_.c_str()) != 0) {
-                throw std::runtime_error("NAT TUN interface already exists: " + tun_name_);
+                throw std::runtime_error(std::string(masquerade_ ? "NAT" : "routed") +
+                                         " TUN interface already exists: " + tun_name_);
             }
             tun_fd_ = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
             if (tun_fd_ < 0) throw_errno("open /dev/net/tun for NAT");
@@ -628,7 +858,8 @@ public:
             }
             const unsigned int ifindex = if_nametoindex(tun_name_.c_str());
             if (ifindex == 0) {
-                throw std::runtime_error("NAT TUN interface was not created: " + tun_name_);
+                throw std::runtime_error(std::string(masquerade_ ? "NAT" : "routed") +
+                                         " TUN interface was not created: " + tun_name_);
             }
             set_ipv4_address(ifindex, config_, tun_name_);
             set_link_up(ifindex, tun_name_);
@@ -639,9 +870,9 @@ public:
         }
     }
 
-    ~NatResources() { cleanup(); }
-    NatResources(const NatResources&) = delete;
-    NatResources& operator=(const NatResources&) = delete;
+    ~IpResources() { cleanup(); }
+    IpResources(const IpResources&) = delete;
+    IpResources& operator=(const IpResources&) = delete;
 
     int fd() const noexcept { return tun_fd_; }
     const std::string& tun_name() const noexcept { return tun_name_; }
@@ -651,7 +882,7 @@ private:
         const std::string tun = "\"" + tun_name_ + "\"";
         const std::string uplink = "\"" + uplink_ + "\"";
         const std::string network = config_.network_cidr();
-        require_nft(
+        std::string commands =
             "create table inet " + filter_table_ + "\n"
             "add chain inet " + filter_table_ +
                 " forward { type filter hook forward priority -10; policy accept; }\n"
@@ -660,12 +891,20 @@ private:
             "add rule inet " + filter_table_ + " forward iifname " + tun +
                 " oifname " + uplink + " accept\n"
             "add rule inet " + filter_table_ + " forward iifname " + uplink +
-                " oifname " + tun + " ct state established,related accept\n"
+                " oifname " + tun + (masquerade_ ? " ct state established,related" :
+                                      " ip daddr " + network) + " accept\n";
+        if (!masquerade_) {
+            commands += "add rule inet " + filter_table_ + " forward iifname " + tun + " drop\n"
+                        "add rule inet " + filter_table_ + " forward oifname " + tun + " drop\n";
+        } else {
+            commands +=
             "create table ip " + nat_table_ + "\n"
             "add chain ip " + nat_table_ +
                 " postrouting { type nat hook postrouting priority srcnat; policy accept; }\n"
             "add rule ip " + nat_table_ + " postrouting oifname " + uplink +
-                " ip saddr " + network + " masquerade\n");
+                " ip saddr " + network + " masquerade\n";
+        }
+        require_nft(commands);
         tables_created_ = true;
     }
 
@@ -685,7 +924,7 @@ private:
         }
         if (tables_created_) {
             remove_nft_table("inet", filter_table_);
-            remove_nft_table("ip", nat_table_);
+            if (masquerade_) remove_nft_table("ip", nat_table_);
             tables_created_ = false;
         }
         forwarding_.reset();
@@ -693,11 +932,12 @@ private:
 
     std::string uplink_;
     ba::NatConfig config_;
-    const std::string tun_name_{"ba" + std::to_string(static_cast<unsigned long>(getpid()))};
+    bool masquerade_;
+    const std::string tun_name_;
     std::string filter_table_;
     std::string nat_table_;
     int tun_fd_{-1};
-    std::unique_ptr<ForwardingState> forwarding_;
+    std::shared_ptr<ForwardingState> forwarding_;
     bool tables_created_{false};
 };
 
@@ -842,10 +1082,11 @@ private:
 };
 
 std::vector<std::uint8_t> make_arp_reply(
-    const ba::MacAddress& guest_mac, std::uint32_t guest_ip, std::uint32_t gateway) {
+    const ba::MacAddress& guest_mac, std::uint32_t guest_ip, std::uint32_t gateway,
+    const ba::MacAddress& gateway_mac) {
     std::vector<std::uint8_t> frame(42, 0);
     write_mac(frame.data(), guest_mac);
-    write_mac(frame.data() + 6, virtual_gateway_mac);
+    write_mac(frame.data() + 6, gateway_mac);
     ba::write_be16(frame.data() + 12, ba::ethertype_arp);
     auto* arp = frame.data() + 14;
     ba::write_be16(arp, ARPHRD_ETHER);
@@ -853,16 +1094,26 @@ std::vector<std::uint8_t> make_arp_reply(
     arp[4] = 6;
     arp[5] = 4;
     ba::write_be16(arp + 6, ARPOP_REPLY);
-    write_mac(arp + 8, virtual_gateway_mac);
+    write_mac(arp + 8, gateway_mac);
     ba::write_be32(arp + 14, gateway);
     write_mac(arp + 18, guest_mac);
     ba::write_be32(arp + 24, guest_ip);
     return frame;
 }
 
+std::vector<std::uint8_t> make_arp_request(
+    std::uint32_t target, std::uint32_t gateway, const ba::MacAddress& gateway_mac) {
+    const ba::MacAddress broadcast{0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    auto frame = make_arp_reply(broadcast, target, gateway, gateway_mac);
+    ba::write_be16(frame.data() + 20, ARPOP_REQUEST);
+    std::fill_n(frame.data() + 32, 6, 0);
+    return frame;
+}
+
 std::vector<std::uint8_t> make_dhcp_reply(
     const ba::MacAddress& guest_mac, const DhcpPacketView& request,
-    std::uint32_t offered_ip, std::uint8_t message_type, const ba::NatConfig& config) {
+    std::uint32_t offered_ip, std::uint8_t message_type, const ba::NatConfig& config,
+    const ba::MacAddress& gateway_mac) {
     constexpr std::size_t ip_offset = 14;
     constexpr std::size_t udp_offset = ip_offset + 20;
     constexpr std::size_t dhcp_offset = udp_offset + 8;
@@ -872,7 +1123,7 @@ std::vector<std::uint8_t> make_dhcp_reply(
     std::vector<std::uint8_t> frame(14 + total_ip_size, 0);
 
     std::fill_n(frame.begin(), 6, 0xff);
-    write_mac(frame.data() + 6, virtual_gateway_mac);
+    write_mac(frame.data() + 6, gateway_mac);
     ba::write_be16(frame.data() + 12, ba::ethertype_ipv4);
     auto* ip = frame.data() + ip_offset;
     ip[0] = 0x45;
@@ -936,12 +1187,12 @@ std::vector<std::uint8_t> make_dhcp_reply(
 
 class BridgeDaemon {
 public:
-    explicit BridgeDaemon(Options options)
-        : options_(std::move(options)), leases_(options_.nat) {
+    BridgeDaemon(Options options, std::size_t index, std::shared_ptr<ForwardingState> forwarding)
+        : options_(std::move(options)), leases_(options_.subnet) {
         try {
             const unsigned int uplink_ifindex = if_nametoindex(options_.uplink.c_str());
             if (uplink_ifindex == 0) throw std::runtime_error("uplink interface not found");
-            if (options_.mode != Mode::nat) {
+            if (!ip_mode(options_.mode)) {
                 uplink_index_ = static_cast<int>(uplink_ifindex);
                 uplink_fd_ = open_packet_socket(options_.uplink, uplink_index_,
                     options_.mode == Mode::ethernet_l2);
@@ -963,8 +1214,10 @@ public:
                 }
             }
 
-            if (options_.mode == Mode::nat) {
-                nat_ = std::make_unique<NatResources>(options_.uplink, options_.nat);
+            if (ip_mode(options_.mode)) {
+                ip_ = std::make_unique<IpResources>(options_.uplink, options_.subnet,
+                                                    index, std::move(forwarding),
+                                                    options_.mode == Mode::nat);
             }
 
             epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
@@ -974,9 +1227,7 @@ public:
             }
             if (bridge_tap_fd_ >= 0) add_epoll(bridge_tap_fd_);
             if (uplink_fd_ >= 0) add_epoll(uplink_fd_);
-            if (nat_) add_epoll(nat_->fd());
-            create_signal_fd();
-            add_epoll(signal_fd_);
+            if (ip_) add_epoll(ip_->fd());
             last_expire_ = Clock::now();
         } catch (...) {
             cleanup();
@@ -987,8 +1238,6 @@ public:
     ~BridgeDaemon() { cleanup(); }
 
     void cleanup() noexcept {
-        if (signal_fd_ >= 0) close(signal_fd_);
-        signal_fd_ = -1;
         if (epoll_fd_ >= 0) close(epoll_fd_);
         epoll_fd_ = -1;
         if (uplink_fd_ >= 0) close(uplink_fd_);
@@ -1001,66 +1250,48 @@ public:
             if (tap.socket_fd >= 0) close(tap.socket_fd);
         }
         taps_.clear();
-        nat_.reset();
+        ip_.reset();
         for (const auto& [name, ifindex] : created_taps_) {
             remove_persistent_tap(name, ifindex);
         }
         created_taps_.clear();
     }
 
-    void run() {
-        std::cerr << "bridgeanything running: mode=" << mode_name()
-                  << ", uplink=" << options_.uplink
-                  << ", taps=" << taps_.size();
-        if (options_.bridge) std::cerr << ", bridge=" << *options_.bridge;
-        std::cerr << '\n';
+    int fd() const noexcept { return epoll_fd_; }
+
+    void service() {
         std::array<epoll_event, 32> events{};
         std::vector<std::uint8_t> buffer(max_frame_size);
-        while (running_) {
-            const int count = epoll_wait(epoll_fd_, events.data(),
-                                         static_cast<int>(events.size()), 1000);
-            if (count < 0) {
-                if (errno == EINTR) continue;
-                throw_errno("epoll_wait");
-            }
-            for (int i = 0; i < count; ++i) {
-                const int fd = events[static_cast<std::size_t>(i)].data.fd;
-                if (fd == signal_fd_) {
-                    signalfd_siginfo info{};
-                    const ssize_t signal_size = read(signal_fd_, &info, sizeof(info));
-                    if (signal_size != static_cast<ssize_t>(sizeof(info))) continue;
-                    running_ = false;
-                } else if (nat_ && fd == nat_->fd()) {
-                    receive_nat(buffer);
-                } else if (fd == bridge_tap_fd_) {
-                    receive_bridge_tap(buffer);
-                } else if (fd == uplink_fd_) {
-                    receive_uplink(buffer);
-                } else {
-                    const auto tap_it = std::find_if(taps_.begin(), taps_.end(),
-                        [fd](const TapPort& tap) { return tap.socket_fd == fd; });
-                    if (tap_it != taps_.end()) {
-                        receive_tap(static_cast<std::size_t>(tap_it - taps_.begin()), buffer);
-                    }
+        const int count = epoll_wait(epoll_fd_, events.data(),
+                                     static_cast<int>(events.size()), 0);
+        if (count < 0) {
+            if (errno == EINTR) return;
+            throw_errno("epoll_wait");
+        }
+        for (int i = 0; i < count; ++i) {
+            const int fd = events[static_cast<std::size_t>(i)].data.fd;
+            if (ip_ && fd == ip_->fd()) {
+                receive_ip(buffer);
+            } else if (fd == bridge_tap_fd_) {
+                receive_bridge_tap(buffer);
+            } else if (fd == uplink_fd_) {
+                receive_uplink(buffer);
+            } else {
+                const auto tap_it = std::find_if(taps_.begin(), taps_.end(),
+                    [fd](const TapPort& tap) { return tap.socket_fd == fd; });
+                if (tap_it != taps_.end()) {
+                    receive_tap(static_cast<std::size_t>(tap_it - taps_.begin()), buffer);
                 }
             }
-            if (Clock::now() - last_expire_ >= std::chrono::minutes(1)) {
-                expire_entries();
-                last_expire_ = Clock::now();
-            }
+        }
+        expire_pending();
+        if (Clock::now() - last_expire_ >= std::chrono::minutes(1)) {
+            expire_entries();
+            last_expire_ = Clock::now();
         }
     }
 
 private:
-    std::string mode_name() const {
-        switch (options_.mode) {
-            case Mode::wifi_l2: return "wifi-l2";
-            case Mode::ethernet_l2: return "ethernet";
-            case Mode::nat: return "nat";
-        }
-        return "unknown";
-    }
-
     void add_epoll(int fd) {
         epoll_event event{};
         event.events = EPOLLIN;
@@ -1070,18 +1301,8 @@ private:
         }
     }
 
-    void create_signal_fd() {
-        sigset_t mask;
-        sigemptyset(&mask);
-        sigaddset(&mask, SIGINT);
-        sigaddset(&mask, SIGTERM);
-        if (sigprocmask(SIG_BLOCK, &mask, nullptr) < 0) throw_errno("sigprocmask");
-        signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
-        if (signal_fd_ < 0) throw_errno("signalfd");
-    }
-
     void receive_tap(std::size_t tap_index, std::vector<std::uint8_t>& buffer) {
-        while (true) {
+        for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
             sockaddr_ll source{};
             socklen_t address_length = sizeof(source);
             const ssize_t length = recvfrom(taps_[tap_index].socket_fd, buffer.data(),
@@ -1100,7 +1321,7 @@ private:
     }
 
     void receive_bridge_tap(std::vector<std::uint8_t>& buffer) {
-        while (true) {
+        for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
             const ssize_t length = read(bridge_tap_fd_, buffer.data(), buffer.size());
             if (length < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -1116,7 +1337,7 @@ private:
     }
 
     void receive_uplink(std::vector<std::uint8_t>& buffer) {
-        while (true) {
+        for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
             sockaddr_ll source{};
             socklen_t address_length = sizeof(source);
             const ssize_t length = recvfrom(uplink_fd_, buffer.data(), buffer.size(), 0,
@@ -1133,30 +1354,36 @@ private:
         }
     }
 
-    void receive_nat(std::vector<std::uint8_t>& buffer) {
-        while (true) {
-            const ssize_t length = read(nat_->fd(), buffer.data(), buffer.size());
+    void receive_ip(std::vector<std::uint8_t>& buffer) {
+        for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
+            const ssize_t length = read(ip_->fd(), buffer.data(), buffer.size());
             if (length < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
                 if (errno == EINTR) continue;
-                std::cerr << "read from NAT TUN: " << std::strerror(errno) << '\n';
+                std::cerr << "read from IP TUN: " << std::strerror(errno) << '\n';
                 return;
             }
             const auto packet = std::span<const std::uint8_t>(
                 buffer.data(), static_cast<std::size_t>(length));
             const auto ip = ba::parse_ipv4(packet);
             if (!ip) continue;
+            if (options_.mode == Mode::routed) {
+                if (!valid_guest_ip(ip->destination)) continue;
+                const auto guest = ip_to_guest_.find(ip->destination);
+                if (guest != ip_to_guest_.end() && guest->second.expires > Clock::now()) {
+                    send_ip_to_guest(packet.first(ip->total_length), guest->second);
+                } else {
+                    if (guest != ip_to_guest_.end()) ip_to_guest_.erase(guest);
+                    queue_for_neighbor(ip->destination, packet.first(ip->total_length));
+                }
+                continue;
+            }
             const auto owner = leases_.owner(ip->destination);
             if (!owner) continue;
             const auto guest = mac_to_tap_.find(*owner);
             if (guest == mac_to_tap_.end()) continue;
-            std::vector<std::uint8_t> frame(ba::ethernet_header_size + ip->total_length, 0);
-            write_mac(frame.data(), *owner);
-            write_mac(frame.data() + 6, virtual_gateway_mac);
-            ba::write_be16(frame.data() + 12, ba::ethertype_ipv4);
-            std::copy_n(packet.data(), ip->total_length,
-                        frame.data() + ba::ethernet_header_size);
-            send_to_tap(guest->second, frame);
+            send_ip_to_guest(packet.first(ip->total_length),
+                             Guest{guest->second, *owner, {}});
         }
     }
 
@@ -1166,8 +1393,8 @@ private:
         if (!ba::is_multicast(ethernet->source)) {
             mac_to_tap_[ethernet->source] = tap_index;
         }
-        if (options_.mode == Mode::nat) {
-            process_nat_frame(tap_index, frame, *ethernet);
+        if (ip_mode(options_.mode)) {
+            process_ip_frame(tap_index, frame, *ethernet);
             return;
         }
         if (options_.mode == Mode::ethernet_l2) {
@@ -1238,13 +1465,20 @@ private:
         send_to_uplink(frame);
     }
 
-    void process_nat_frame(
+    void process_ip_frame(
         std::size_t tap_index, std::span<std::uint8_t> frame,
         const ba::EthernetView& ethernet) {
+        if (options_.mode == Mode::routed && ba::is_multicast(ethernet.source)) return;
         if (ethernet.ethertype == ba::ethertype_arp) {
             const auto target_ip = arp_protocol_address(frame, ethernet, true);
             const auto source_ip = arp_protocol_address(frame, ethernet, false);
             if (!target_ip || !source_ip || frame.size() < ethernet.payload_offset + 28) return;
+            const auto operation = ba::read_be16(frame.data() + ethernet.payload_offset + 6);
+            if (options_.mode == Mode::routed &&
+                ((*source_ip != 0 && !valid_guest_ip(*source_ip)) ||
+                 (operation != ARPOP_REQUEST && operation != ARPOP_REPLY) ||
+                 !std::equal(ethernet.source.begin(), ethernet.source.end(),
+                             frame.data() + ethernet.payload_offset + 8))) return;
             if (*source_ip != 0) {
                 const auto source_mac = std::span<const std::uint8_t>(
                     frame.data() + ethernet.payload_offset + 8, 6);
@@ -1252,9 +1486,11 @@ private:
                 std::copy(source_mac.begin(), source_mac.end(), mac.begin());
                 learn_ip(*source_ip, tap_index, mac);
             }
-            if (*target_ip == options_.nat.gateway && *source_ip != 0) {
+            if (*target_ip == options_.subnet.gateway &&
+                (*source_ip != 0 || options_.mode == Mode::routed) &&
+                (options_.mode == Mode::nat || operation == ARPOP_REQUEST)) {
                 const auto response = make_arp_reply(ethernet.source, *source_ip,
-                                                     options_.nat.gateway);
+                                                     options_.subnet.gateway, options_.gateway_mac);
                 send_to_tap(tap_index, response);
             }
             return;
@@ -1262,14 +1498,18 @@ private:
         if (ethernet.ethertype != ba::ethertype_ipv4) return;
         const auto ip = ba::parse_ipv4(frame, ethernet.payload_offset);
         if (!ip) return;
-        if (ip->source != 0) learn_ip(ip->source, tap_index, ethernet.source);
+        if (ip->source != 0 &&
+            (options_.mode != Mode::routed || valid_guest_ip(ip->source))) {
+            learn_ip(ip->source, tap_index, ethernet.source);
+        }
 
         const auto dhcp = parse_dhcp(frame, ethernet, *ip);
         if (dhcp && dhcp->op == 1 && dhcp->hlen == 6 &&
             dhcp->client_mac == ethernet.source) {
+            if (options_.mode == Mode::routed && !options_.routed_dhcp) return;
             if (dhcp->message_type == 1 || dhcp->message_type == 3) {
                 if (dhcp->message_type == 3 && dhcp->has_server_identifier &&
-                    dhcp->server_identifier != options_.nat.gateway) {
+                    dhcp->server_identifier != options_.subnet.gateway) {
                     return;
                 }
                 const auto address = leases_.lease(dhcp->client_mac);
@@ -1281,7 +1521,7 @@ private:
                     const auto reply = make_dhcp_reply(dhcp->client_mac, *dhcp,
                         invalid_requested_address ? 0U : *address,
                         invalid_requested_address ? 6U : (dhcp->message_type == 1 ? 2U : 5U),
-                        options_.nat);
+                        options_.subnet, options_.gateway_mac);
                     send_to_tap(tap_index, reply);
                     if (!invalid_requested_address) {
                         learn_ip(*address, tap_index, dhcp->client_mac);
@@ -1292,11 +1532,15 @@ private:
             }
             return;
         }
-        if (!leases_.owns(ethernet.source, ip->source)) return;
+        if (options_.mode == Mode::nat) {
+            if (!leases_.owns(ethernet.source, ip->source)) return;
+        } else if (!valid_guest_ip(ip->source) || ethernet.destination != options_.gateway_mac) {
+            return;
+        }
         const auto* packet = frame.data() + ip->offset;
-        const ssize_t written = write(nat_->fd(), packet, ip->total_length);
+        const ssize_t written = write(ip_->fd(), packet, ip->total_length);
         if (written < 0 || static_cast<std::size_t>(written) != ip->total_length) {
-            std::cerr << "write to NAT TUN: "
+            std::cerr << "write to IP TUN: "
                       << (written < 0 ? std::strerror(errno) : "short write") << '\n';
         }
     }
@@ -1388,6 +1632,72 @@ private:
             if (ip_to_guest_.size() >= max_ip_entries) return;
         }
         ip_to_guest_[address] = Guest{tap_index, mac, Clock::now() + entry_lifetime};
+        const auto pending = pending_neighbors_.find(address);
+        if (pending != pending_neighbors_.end()) {
+            const auto guest = ip_to_guest_.find(address);
+            for (const auto& packet : pending->second.packets) {
+                send_ip_to_guest(packet, guest->second);
+            }
+            pending_neighbors_.erase(pending);
+        }
+    }
+
+    bool valid_guest_ip(std::uint32_t address) const {
+        const auto& config = options_.subnet;
+        return (address & config.mask) == config.network &&
+               address > config.gateway && address < (config.network | ~config.mask);
+    }
+
+    void send_ip_to_guest(std::span<const std::uint8_t> packet, const Guest& guest) {
+        if (packet.size() > max_frame_size) {
+            throw std::runtime_error("IP packet exceeds maximum frame size");
+        }
+        std::vector<std::uint8_t> frame(ba::ethernet_header_size + packet.size(), 0);
+        write_mac(frame.data(), guest.mac);
+        write_mac(frame.data() + 6, options_.gateway_mac);
+        ba::write_be16(frame.data() + 12, ba::ethertype_ipv4);
+        std::copy(packet.begin(), packet.end(), frame.begin() + ba::ethernet_header_size);
+        send_to_tap(guest.tap_index, frame);
+    }
+
+    void queue_for_neighbor(std::uint32_t address, std::span<const std::uint8_t> packet) {
+        const auto now = Clock::now();
+        auto it = pending_neighbors_.find(address);
+        if (it == pending_neighbors_.end()) {
+            if (pending_neighbors_.size() >= max_pending_destinations) {
+                std::cerr << "routed neighbor queue is full\n";
+                return;
+            }
+            it = pending_neighbors_.emplace(address, PendingNeighbor{{}, now, now}).first;
+            flood_taps(make_arp_request(address, options_.subnet.gateway, options_.gateway_mac));
+        } else if (now - it->second.last_probe >= std::chrono::seconds(1)) {
+            it->second.last_probe = now;
+            flood_taps(make_arp_request(address, options_.subnet.gateway, options_.gateway_mac));
+        }
+        if (it->second.packets.size() >= max_pending_packets_per_destination) {
+            std::cerr << "routed neighbor packet queue is full for "
+                      << ba::format_ipv4_address(address) << '\n';
+            return;
+        }
+        it->second.packets.emplace_back(packet.begin(), packet.end());
+    }
+
+    void expire_pending() {
+        const auto now = Clock::now();
+        for (auto it = pending_neighbors_.begin(); it != pending_neighbors_.end();) {
+            if (now - it->second.started >= neighbor_timeout) {
+                std::cerr << "routed neighbor resolution timed out for "
+                          << ba::format_ipv4_address(it->first) << '\n';
+                it = pending_neighbors_.erase(it);
+            } else {
+                if (now - it->second.last_probe >= std::chrono::seconds(1)) {
+                    it->second.last_probe = now;
+                    flood_taps(make_arp_request(it->first, options_.subnet.gateway,
+                                                options_.gateway_mac));
+                }
+                ++it;
+            }
+        }
     }
 
     void expire_entries() {
@@ -1474,15 +1784,169 @@ private:
     int bridge_tap_fd_{-1};
     std::string bridge_tap_name_;
     int epoll_fd_{-1};
-    int signal_fd_{-1};
-    bool running_{true};
     ba::MacAddress uplink_mac_{};
-    std::unique_ptr<NatResources> nat_;
+    std::unique_ptr<IpResources> ip_;
     std::unordered_map<ba::MacAddress, std::size_t, ba::MacHash> mac_to_tap_;
     std::unordered_map<std::uint32_t, Guest> ip_to_guest_;
     std::unordered_map<std::string, Guest> ipv6_to_guest_;
+    struct PendingNeighbor {
+        std::vector<std::vector<std::uint8_t>> packets;
+        Clock::time_point started;
+        Clock::time_point last_probe;
+    };
+    std::unordered_map<std::uint32_t, PendingNeighbor> pending_neighbors_;
     LeasePool leases_;
     Clock::time_point last_expire_{};
+};
+
+struct GroupPort {
+    std::string group;
+    std::string name;
+    int fd{-1};
+};
+
+class BridgeManager {
+public:
+    explicit BridgeManager(std::vector<Options> options) {
+        try {
+            sigset_t mask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGINT);
+            sigaddset(&mask, SIGTERM);
+            if (sigprocmask(SIG_BLOCK, &mask, nullptr) < 0) throw_errno("sigprocmask");
+            signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+            if (signal_fd_ < 0) throw_errno("signalfd");
+            epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+            if (epoll_fd_ < 0) throw_errno("epoll_create1");
+            add_epoll(signal_fd_);
+
+            if (std::any_of(options.begin(), options.end(),
+                            [](const Options& entry) { return ip_mode(entry.mode); })) {
+                forwarding_ = std::make_shared<ForwardingState>();
+            }
+            workers_.reserve(options.size());
+            group_ports_.reserve(options.size());
+            for (std::size_t i = 0; i < options.size(); ++i) {
+                options[i].gateway_mac[4] = static_cast<std::uint8_t>((i + 1U) >> 8U);
+                options[i].gateway_mac[5] = static_cast<std::uint8_t>((i + 1U) & 0xffU);
+                try {
+                    workers_.push_back(std::make_unique<BridgeDaemon>(options[i], i, forwarding_));
+                } catch (const std::exception& error) {
+                    if (options[i].name.empty()) throw;
+                    throw std::runtime_error("bridge section " + options[i].name + ": " +
+                                             error.what());
+                }
+                add_epoll(workers_.back()->fd());
+            }
+            for (std::size_t i = 0; i < options.size(); ++i) {
+                if (!options[i].group) continue;
+                const auto count = std::count_if(options.begin(), options.end(), [&](const auto& entry) {
+                    return entry.group == options[i].group;
+                });
+                if (count < 2) continue;
+                const std::string name = "bg" + std::to_string(static_cast<unsigned long>(getpid())) +
+                                         "x" + std::to_string(i);
+                const auto tap = create_bridge_tap(name, *options[i].bridge);
+                group_ports_.push_back(GroupPort{*options[i].group, name, tap.fd});
+                add_epoll(tap.fd);
+            }
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    ~BridgeManager() { cleanup(); }
+    BridgeManager(const BridgeManager&) = delete;
+    BridgeManager& operator=(const BridgeManager&) = delete;
+
+    void run() {
+        std::cerr << "bridgeanything running: bridges=" << workers_.size() << '\n';
+        std::array<epoll_event, 32> events{};
+        std::vector<std::uint8_t> buffer(max_frame_size);
+        bool running = true;
+        auto last_tick = Clock::now();
+        while (running) {
+            const int count = epoll_wait(epoll_fd_, events.data(),
+                                         static_cast<int>(events.size()), 1000);
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                throw_errno("manager epoll_wait");
+            }
+            for (int i = 0; i < count; ++i) {
+                const int fd = events[static_cast<std::size_t>(i)].data.fd;
+                if (fd == signal_fd_) {
+                    signalfd_siginfo info{};
+                    if (read(signal_fd_, &info, sizeof(info)) ==
+                        static_cast<ssize_t>(sizeof(info))) running = false;
+                } else {
+                    const auto worker = std::find_if(workers_.begin(), workers_.end(),
+                        [fd](const auto& entry) { return entry->fd() == fd; });
+                    if (worker != workers_.end()) {
+                        (*worker)->service();
+                    } else {
+                        const auto port = std::find_if(group_ports_.begin(), group_ports_.end(),
+                            [fd](const auto& entry) { return entry.fd == fd; });
+                        if (port != group_ports_.end()) forward_group(*port, buffer);
+                    }
+                }
+            }
+            if (Clock::now() - last_tick >= std::chrono::seconds(1)) {
+                for (const auto& worker : workers_) worker->service();
+                last_tick = Clock::now();
+            }
+        }
+    }
+
+private:
+    void add_epoll(int fd) {
+        epoll_event event{};
+        event.events = EPOLLIN;
+        event.data.fd = fd;
+        if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event) < 0) {
+            throw_errno("manager epoll_ctl add");
+        }
+    }
+
+    void forward_group(const GroupPort& source, std::vector<std::uint8_t>& buffer) {
+        for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
+            const ssize_t length = read(source.fd, buffer.data(), buffer.size());
+            if (length < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+                if (errno == EINTR) continue;
+                throw_errno("read group TAP " + source.name);
+            }
+            if (length == 0) return;
+            for (const auto& target : group_ports_) {
+                if (target.fd == source.fd || target.group != source.group) continue;
+                const ssize_t written = write(target.fd, buffer.data(),
+                                              static_cast<std::size_t>(length));
+                if (written != length) {
+                    std::cerr << "write group TAP " << target.name << ": "
+                              << (written < 0 ? std::strerror(errno) : "short write") << '\n';
+                }
+            }
+        }
+    }
+
+    void cleanup() noexcept {
+        if (epoll_fd_ >= 0) close(epoll_fd_);
+        epoll_fd_ = -1;
+        for (const auto& port : group_ports_) {
+            if (port.fd >= 0) close(port.fd);
+        }
+        group_ports_.clear();
+        workers_.clear();
+        forwarding_.reset();
+        if (signal_fd_ >= 0) close(signal_fd_);
+        signal_fd_ = -1;
+    }
+
+    int signal_fd_{-1};
+    int epoll_fd_{-1};
+    std::shared_ptr<ForwardingState> forwarding_;
+    std::vector<std::unique_ptr<BridgeDaemon>> workers_;
+    std::vector<GroupPort> group_ports_;
 };
 
 }  // namespace
@@ -1490,7 +1954,7 @@ private:
 int main(int argc, char** argv) {
     try {
         auto options = parse_options(argc, argv);
-        BridgeDaemon daemon(std::move(options));
+        BridgeManager daemon(std::move(options));
         daemon.run();
     } catch (const std::exception& error) {
         std::cerr << "bridgeanything: " << error.what() << '\n';
