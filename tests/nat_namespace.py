@@ -1,4 +1,5 @@
 import ipaddress
+import fcntl
 import json
 import os
 import select
@@ -105,7 +106,7 @@ def receive_udp(sock, source, destination, destination_port):
 def run_case(binary, network, dns, expected_first, env):
     net = ipaddress.IPv4Network(network)
     gateway = str(net.network_address + 1)
-    args = [binary, "--mode", "nat", "--uplink", "up0", "--bridge", "br0",
+    args = [binary, "--mode", "nat", "--uplink", "up0", "--bridge", "batestbr0",
             "--tap", "ba0"]
     if network != "10.77.0.0/24":
         args += ["--nat-network", network, "--nat-dns", dns]
@@ -125,7 +126,11 @@ def run_case(binary, network, dns, expected_first, env):
             raise AssertionError("NAT setup did not finish: " + startup)
 
         interface = f"ba{process.pid}"
+        bridge_tap = json.loads(command("ip", "-j", "link", "show", "dev", "ba0"))[0]
+        assert bridge_tap["master"] == "batestbr0"
+        assert "UP" in bridge_tap["flags"]
         addresses = json.loads(command("ip", "-j", "address", "show", "dev", interface))
+        assert "UP" in addresses[0]["flags"]
         assert any(item["local"] == gateway and item["prefixlen"] == net.prefixlen
                    for item in addresses[0]["addr_info"])
         rules = command("nft", "list", "ruleset")
@@ -200,7 +205,7 @@ def test_table_collision(binary, env):
                "os.execv(sys.argv[1], sys.argv[1:])")
     process = subprocess.Popen(
         [sys.executable, "-c", wrapper, binary, "--mode", "nat", "--uplink", "up0",
-         "--bridge", "br0", "--tap", "ba0"],
+         "--bridge", "batestbr0", "--tap", "ba0"],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         env=env)
     table = f"ba_nat_{process.pid}"
@@ -222,6 +227,120 @@ def test_table_collision(binary, env):
         command("nft", "delete", "table", "ip", table)
 
 
+def test_tun_collision(binary, env):
+    wrapper = ("import os,sys; sys.stdin.buffer.read(1); "
+               "os.execv(sys.argv[1], sys.argv[1:])")
+    process = subprocess.Popen(
+        [sys.executable, "-c", wrapper, binary, "--mode", "nat", "--uplink", "up0",
+         "--bridge", "batestbr0", "--tap", "ba0"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        env=env)
+    interface = f"ba{process.pid}"
+    try:
+        command("ip", "link", "add", interface, "type", "dummy")
+        _, stderr = process.communicate(input=b"x", timeout=10)
+        assert process.returncode == 1, stderr
+        assert b"NAT TUN interface already exists" in stderr, stderr
+        assert subprocess.run(["ip", "link", "show", "dev", interface],
+                              capture_output=True).returncode == 0
+        assert subprocess.run(["ip", "link", "show", "dev", "ba0"],
+                              capture_output=True).returncode != 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+        command("ip", "link", "delete", interface)
+
+
+def test_direct_tap(binary, env):
+    process = subprocess.Popen(
+        [binary, "--mode", "wifi-l2", "--uplink", "up0", "--tap", "qtap0",
+         "--tap-owner", str(os.getuid())],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
+    guest_fd = None
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if select.select([process.stderr], [], [], 0.1)[0]:
+                line = process.stderr.readline()
+                if "bridgeanything running:" in line:
+                    break
+            if process.poll() is not None:
+                raise AssertionError("daemon failed: " + process.stderr.read())
+        else:
+            raise AssertionError("direct TAP setup did not finish")
+        link = json.loads(command("ip", "-j", "link", "show", "dev", "qtap0"))[0]
+        assert "UP" in link["flags"]
+        guest_fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+        fcntl.ioctl(guest_fd, 0x400454CA, struct.pack("16sH22x", b"qtap0", 0x1002))
+        mac = bytes.fromhex("020000000099")
+        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as peer:
+            peer.bind(("uppeer", 0))
+            peer_mac = bytes.fromhex(json.loads(
+                command("ip", "-j", "link", "show", "dev", "uppeer"))[0]["address"]
+                .replace(":", ""))
+            os.write(guest_fd, udp_frame(mac, peer_mac, "10.1.1.2", "198.18.0.2",
+                                         12345, 9876))
+            outgoing, port = receive_udp(peer, "10.1.1.2", "198.18.0.2", 9876)
+            assert outgoing[6:12] != mac
+            peer.send(udp_frame(peer_mac, outgoing[6:12], "198.18.0.2", "10.1.1.2",
+                                9876, port))
+            deadline = time.monotonic() + 5
+            received = False
+            while time.monotonic() < deadline:
+                if not select.select([guest_fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                    break
+                reply = os.read(guest_fd, 65536)
+                if (len(reply) >= 34 and reply[0:6] == mac and
+                        reply[12:14] == b"\x08\x00" and
+                        socket.inet_ntoa(reply[30:34]) == "10.1.1.2"):
+                    received = True
+                    break
+            if not received:
+                raise AssertionError("no packet delivered to TAP")
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        try:
+            _, stderr = process.communicate(timeout=5)
+        finally:
+            if guest_fd is not None:
+                os.close(guest_fd)
+        if process.returncode != 0:
+            raise AssertionError(f"daemon exit {process.returncode}: {stderr}")
+    assert subprocess.run(["ip", "link", "show", "dev", "qtap0"],
+                          capture_output=True).returncode != 0
+
+
+def test_invalid_bridge(binary, env):
+    command("ip", "link", "add", "downbr", "type", "bridge")
+    try:
+        for bridge, expected in (("uppeer", "not a Linux bridge"),
+                                 ("missingbr", "bridge interface not found"),
+                                 ("downbr", "Linux bridge must be up")):
+            result = subprocess.run(
+                [binary, "--mode", "wifi-l2", "--uplink", "up0", "--bridge", bridge,
+                 "--tap", "ba0"], capture_output=True, text=True, env=env)
+            assert result.returncode == 1 and expected in result.stderr, result.stderr
+            assert subprocess.run(["ip", "link", "show", "dev", "ba0"],
+                                  capture_output=True).returncode != 0
+    finally:
+        command("ip", "link", "delete", "downbr")
+
+
+def test_tap_collision(binary, env):
+    command("ip", "link", "add", "qtap0", "type", "dummy")
+    try:
+        result = subprocess.run(
+            [binary, "--mode", "wifi-l2", "--uplink", "up0", "--tap", "qtap0"],
+            capture_output=True, text=True, env=env)
+        assert result.returncode == 1 and "TAP interface already exists" in result.stderr
+        assert subprocess.run(["ip", "link", "show", "dev", "qtap0"],
+                              capture_output=True).returncode == 0
+    finally:
+        command("ip", "link", "delete", "qtap0")
+
+
 def child(binary):
     command("ip", "link", "add", "up0", "type", "veth", "peer", "name", "uppeer")
     command("ip", "address", "add", "198.18.0.1/24", "dev", "up0")
@@ -230,19 +349,22 @@ def child(binary):
     peer_mac = json.loads(command("ip", "-j", "link", "show", "dev", "uppeer"))[0]["address"]
     command("ip", "neigh", "add", "198.18.0.2", "lladdr", peer_mac,
             "nud", "permanent", "dev", "up0")
-    command("ip", "link", "add", "br0", "type", "bridge")
-    command("ip", "link", "set", "br0", "up")
+    command("ip", "link", "add", "batestbr0", "type", "bridge")
+    command("ip", "link", "set", "batestbr0", "up")
     command("ip", "link", "add", "guest0", "type", "veth", "peer", "name", "port0")
-    command("ip", "link", "set", "port0", "master", "br0")
+    command("ip", "link", "set", "port0", "master", "batestbr0")
     command("ip", "link", "set", "port0", "up")
     command("ip", "link", "set", "guest0", "up")
     with tempfile.TemporaryDirectory() as path:
-        os.symlink(shutil.which("ip"), os.path.join(path, "ip"))
         env = dict(os.environ, PATH=path)
         run_case(binary, "10.77.0.0/24", "1.1.1.1", "10.77.0.10", env)
         run_case(binary, "192.168.40.0/27", "9.9.9.9", "192.168.40.10", env)
         run_case(binary, "192.168.44.0/30", "8.8.4.4", "192.168.44.2", env)
         test_table_collision(binary, env)
+        test_tun_collision(binary, env)
+        test_direct_tap(binary, env)
+        test_invalid_bridge(binary, env)
+        test_tap_collision(binary, env)
 
 
 if __name__ == "__main__":
