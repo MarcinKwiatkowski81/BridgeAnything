@@ -10,7 +10,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NFTABLES REQUIRED IMPORTED_TARGET libnftables)
 
-add_executable(bridgeanything src/main.cpp)
+add_executable(bridgeanything
+    src/main.cpp
+    src/options.cpp
+    src/linux_network.cpp
+    src/protocol.cpp
+    src/bridge_daemon.cpp
+    src/bridge_manager.cpp)
 target_include_directories(bridgeanything PRIVATE include)
 target_link_libraries(bridgeanything PRIVATE PkgConfig::NFTABLES)
 target_compile_options(bridgeanything PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
@@ -47,3 +53,4 @@ endif()
 install(TARGETS bridgeanything RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES packaging/bridgeanything@.service
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
+install(FILES docs/bridgeanything.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)

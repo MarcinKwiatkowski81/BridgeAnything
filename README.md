@@ -35,10 +35,48 @@ ctest --test-dir build --output-on-failure
 sudo cmake --install build
 ```
 
+The installed manual is available as `man bridgeanything`.
+
 The installed systemd unit is placed under
 `<install-prefix>/<libdir>/systemd/system`. If using a custom install prefix,
 ensure systemd searches that directory and its standard executable search path
 contains the installed `bridgeanything` binary; otherwise adjust the unit.
+
+The implementation is organized under `src/`: `options` handles configuration,
+`linux_network` manages Linux network resources, `protocol` handles DHCP/ARP,
+`bridge_daemon` forwards traffic for one connection, and `bridge_manager`
+coordinates connections and L2 groups. Headers are in `include/`.
+
+## Debian and Ubuntu package
+
+Install the build dependencies and build a native Debian package:
+
+```sh
+sudo apt install build-essential cmake debhelper libnftables-dev pkgconf \
+  python3 iproute2 nftables util-linux
+dpkg-buildpackage -us -uc -b
+sudo apt install ../bridgeanything_0.1.0_$(dpkg --print-architecture).deb
+```
+
+Build on the target Debian or Ubuntu release; binary dependencies reflect the
+libraries available on the build system.
+
+The package installs the binary and systemd template but does not enable or
+start a service. An example configuration is provided at
+`/usr/share/doc/bridgeanything/examples/lab.conf`; adapt and copy it to
+`/etc/bridgeanything/lab.conf` before enabling `bridgeanything@lab.service`.
+Stop running instances before upgrading or removing the package; the package
+does not automatically stop or restart template instances.
+Namespace integration tests require access to `/dev/net/tun` and working
+unprivileged user/network namespaces; otherwise those tests are skipped.
+
+## Author
+
+Marcin Kwiatkowski <marcin@kwiatkowski.info.pl>
+
+## License
+
+BridgeAnything is licensed under GPL-2.0-only; see [LICENSE](LICENSE).
 
 ## Configuration and systemd service
 

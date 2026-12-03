@@ -1,5 +1,5 @@
-#include "bridgeanything/packet.hpp"
-#include "bridgeanything/nat_config.hpp"
+#include "packet.h"
+#include "nat_config.h"
 
 #include <array>
 #include <cstdint>

@@ -1,0 +1,5 @@
+tar-ignore
+tar-ignore = build
+tar-ignore = build-*
+tar-ignore = obj-*
+tar-ignore = CMakeUserPresets.json

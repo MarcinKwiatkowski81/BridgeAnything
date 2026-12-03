@@ -1,0 +1,23 @@
+Source: bridgeanything
+Section: net
+Priority: optional
+Maintainer: Marcin Kwiatkowski <marcin@kwiatkowski.info.pl>
+Build-Depends:
+ cmake (>= 3.20),
+ debhelper-compat (= 13),
+ iproute2,
+ libnftables-dev,
+ nftables,
+ pkgconf | pkg-config,
+ python3
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/MarcinKwiatkowski81/BridgeAnything
+
+Package: bridgeanything
+Architecture: linux-any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: Linux bridge and routing forwarder for virtual machines
+ Connect QEMU and GNS3 virtual machines to Wi-Fi or Ethernet using
+ MAC translation, Ethernet forwarding, IPv4 NAT, or IPv4 routing.
+ Multiple Linux bridges can be managed by one daemon.

@@ -1,0 +1,66 @@
+#pragma once
+
+#include "nat_config.h"
+
+#include <sys/types.h>
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace bridgeanything::app {
+
+void throw_errno(std::string_view action);
+
+struct BridgeTap {
+    int fd{-1};
+    int ifindex{-1};
+};
+
+BridgeTap create_bridge_tap(const std::string& tap_name, const std::string& bridge_name);
+int open_packet_socket(const std::string& ifname, int ifindex, bool promiscuous);
+int create_persistent_tap(const std::string& name, std::optional<uid_t> owner);
+void remove_persistent_tap(const std::string& name, unsigned int ifindex) noexcept;
+
+class ForwardingState {
+public:
+    ForwardingState();
+    ~ForwardingState();
+    ForwardingState(const ForwardingState&) = delete;
+    ForwardingState& operator=(const ForwardingState&) = delete;
+
+private:
+    char original_{'0'};
+    bool changed_{false};
+};
+
+class IpResources {
+public:
+    IpResources(const std::string& uplink, const NatConfig& config, std::size_t index,
+                std::shared_ptr<ForwardingState> forwarding, bool masquerade);
+    ~IpResources();
+    IpResources(const IpResources&) = delete;
+    IpResources& operator=(const IpResources&) = delete;
+
+    int fd() const noexcept;
+    const std::string& tun_name() const noexcept;
+
+private:
+    void install_nft();
+    void remove_nft_table(const std::string& family, const std::string& table) noexcept;
+    void cleanup() noexcept;
+
+    std::string uplink_;
+    NatConfig config_;
+    bool masquerade_;
+    const std::string tun_name_;
+    std::string filter_table_;
+    std::string nat_table_;
+    int tun_fd_{-1};
+    std::shared_ptr<ForwardingState> forwarding_;
+    bool tables_created_{false};
+};
+
+}  // namespace bridgeanything::app

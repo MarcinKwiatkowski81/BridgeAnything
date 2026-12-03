@@ -1,0 +1,449 @@
+.TH BRIDGEANYTHING 1 "December 2026" "BridgeAnything 0.1.0"
+.SH NAME
+bridgeanything \- connect virtual machines and Linux bridges to network uplinks
+.SH SYNOPSIS
+.B bridgeanything
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-section
+.IR NAME ]
+.RB [ \-\-mode
+.IR MODE ]
+.RB [ \-\-uplink
+.IR INTERFACE ]
+.RB [ \-\-bridge
+.IR BRIDGE ]
+.RB [ \-\-tap
+.IR INTERFACE ]...
+.RB [ \-\-tap\-owner
+.IR UID ]
+.RB [ \-\-nat\-network
+.IR CIDR ]
+.RB [ \-\-nat\-dns
+.IR ADDRESS ]
+.RB [ \-\-routed\-network
+.IR CIDR ]
+.RB [ \-\-routed\-dns
+.IR ADDRESS ]
+.RB [ \-\-routed\-dhcp
+.BR on | off ]
+.PP
+.B bridgeanything
+.RB [ \-h | \-\-help ]
+.SH DESCRIPTION
+BridgeAnything is a Linux network forwarder for QEMU, GNS3, and other
+TAP-connected guests.
+It connects guest interfaces, or an existing Linux bridge, to an uplink using
+Wi-Fi station MAC translation, Ethernet forwarding, IPv4 NAT, or IPv4 routing
+without NAT.
+It runs in the foreground and logs to standard error.
+.PP
+In direct TAP mode, one or more TAP interfaces are created for guest use.
+With
+.BR \-\-bridge ,
+one private TAP is attached to an existing Linux bridge, which continues to
+switch traffic between its guest-facing ports.
+Named configuration sections can run multiple bridge-to-uplink connections in
+one process; optional L2 groups connect selected bridges.
+.PP
+BridgeAnything uses Linux TAP, packet sockets, rtnetlink, and epoll.
+NAT and routed modes also use a TUN device and libnftables.
+The daemon does not execute
+.BR ip (8)
+or
+.BR nft (8).
+.SH OPTIONS
+.TP
+.BI \-\-config " FILE"
+Read settings from FILE.
+There is no implicit configuration file or automatic reload.
+Command-line options override file values regardless of their position
+relative to this option; see
+.BR CONFIGURATION .
+.TP
+.BI \-\-section " NAME"
+Apply command-line overrides to the named
+.B [bridge NAME]
+section.
+This option selects the section to override, not which sections run.
+When a file contains multiple named sections, all CLI setting overrides require
+.BR \-\-section .
+It is optional for a single named section and invalid without named sections.
+.TP
+.BI \-\-mode " MODE"
+Select
+.BR wifi\-l2 ,
+.BR ethernet ,
+.BR nat ,
+or
+.BR routed .
+The default is
+.BR wifi\-l2 .
+See
+.BR MODES .
+.TP
+.BI \-\-uplink " INTERFACE"
+Use INTERFACE as the uplink.
+An uplink is required and must already exist.
+.TP
+.BI \-\-tap " INTERFACE"
+Create a TAP interface with this name.
+In direct mode, specify at least one TAP; repeat the option for multiple guests.
+With
+.BR \-\-bridge ,
+specify exactly one daemon-owned bridge port.
+An interface with the requested name must not already exist.
+If any
+.B \-\-tap
+options are supplied on the command line, they replace the entire TAP list
+from the selected configuration section.
+.TP
+.BI \-\-bridge " BRIDGE"
+Attach the daemon-owned TAP to an existing, up Linux bridge.
+Guest-facing interfaces must be separate ports on that bridge.
+Do not pass the daemon's private bridge TAP to QEMU.
+.TP
+.BI \-\-tap\-owner " UID"
+Assign the direct-mode TAPs to the numeric user ID UID, so that guest software
+running under that user can open them.
+This option is invalid in Linux bridge mode.
+.TP
+.BI \-\-nat\-network " CIDR"
+Set the private IPv4 subnet for NAT mode.
+The default is 10.77.0.0/24.
+The network address must have no host bits.
+See
+.BR "IPV4 SUBNETS AND DHCP" .
+.TP
+.BI \-\-nat\-dns " ADDRESS"
+Set the single IPv4 DNS server advertised by NAT DHCP.
+The default is 1.1.1.1.
+The address must be unicast and reachable by guests.
+.TP
+.BI \-\-routed\-network " CIDR"
+Set the IPv4 subnet for routed mode.
+The default is 10.77.0.0/24.
+The same subnet restrictions apply as in NAT mode.
+.TP
+.BI \-\-routed\-dns " ADDRESS"
+Set the single IPv4 DNS server advertised by routed-mode DHCP.
+The default is 1.1.1.1.
+When routed DHCP is disabled, configure DNS on guests separately.
+.TP
+.BI \-\-routed\-dhcp " on|off"
+Enable or disable the built-in DHCP server in routed mode.
+The default is
+.BR on .
+With
+.BR off ,
+configure guest addresses manually or provide another DHCP server.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit successfully.
+.PP
+The
+.B \-\-nat\-*
+options are valid only in NAT mode, and
+.B \-\-routed\-*
+options only in routed mode.
+.SH MODES
+.SS Wi-Fi station MAC translation: wifi-l2
+The daemon translates guest Ethernet source MAC addresses to the uplink MAC,
+learns guest IPv4/ARP mappings for return traffic, and forwards DHCP requests
+to the upstream DHCP server with the broadcast flag set.
+The access point sees the host's Wi-Fi MAC.
+.PP
+This is L2 emulation, not a transparent standards-compliant Wi-Fi bridge.
+Non-IP unicast traffic cannot reliably be demultiplexed for multiple guests.
+IPv6 address learning is best-effort: Neighbor Discovery link-layer options
+are not translated, so IPv6 is not a supported production path.
+VLAN-tagged Wi-Fi traffic is unsupported.
+AP isolation, DHCP policy, multicast filtering, and router behavior can impose
+additional restrictions.
+.SS Ethernet forwarding: ethernet
+The daemon acts as a small multi-port Ethernet switch, preserving Ethernet
+frames and enabling promiscuous reception on the uplink.
+Broadcast, multicast, and unknown unicast frames are flooded.
+Do not also enslave the uplink or direct-mode TAPs to another Linux bridge.
+For GNS3, use the existing-bridge integration instead.
+.SS IPv4 NAT: nat
+The daemon provides a private IPv4 network, gateway ARP, and a DHCP server.
+The kernel routes traffic through the selected uplink and masquerades the
+guest subnet.
+Guest IPv4 packets are accepted only from a MAC/IP pair with a current
+daemon DHCP lease; manually assigned addresses are not supported in this mode.
+.PP
+The default subnet is 10.77.0.0/24, the gateway is 10.77.0.1, the DHCP pool
+is 10.77.0.10 through 10.77.0.250, and the advertised DNS server is 1.1.1.1.
+NAT mode is IPv4-only and relies on kernel conntrack and NAT.
+It does not configure port forwarding.
+.SS IPv4 routing without NAT: routed
+Guests use a separate IPv4 subnet, but packets are forwarded without
+masquerading their IP addresses or ports.
+Built-in DHCP is enabled by default; static addresses are also supported.
+Configure guests with an address and prefix in the selected subnet and the
+first usable address as their gateway.
+.PP
+The upstream router, or each upstream host, must have a return route to the
+guest subnet via this host's uplink IPv4 address.
+BridgeAnything does not install that route.
+Some Wi-Fi networks reject guest source addresses or do not permit the required
+route.
+This mode is IPv4-only and is not an IP-spoofing or tenant-isolation mechanism.
+For unknown static destinations, the daemon uses ARP and buffers a limited
+number of packets briefly while resolving the guest.
+.SH IPV4 SUBNETS AND DHCP
+NAT and routed networks accept IPv4 CIDR prefixes from /1 to /30.
+Host bits must be zero and the entire network must be unicast: 0/8, loopback,
+multicast, and reserved ranges are rejected.
+The first usable address, network + 1, is the gateway.
+The DHCP pool starts at network + 10 and ends at the lower of network + 250
+and the last usable address.
+If the subnet is too small to contain network + 10, the pool starts at
+network + 2; a /30 therefore provides one client address.
+.PP
+The built-in DHCP server advertises the subnet mask, gateway, one configured
+DNS address, and a 12-hour lease.
+Leases are kept in memory and are lost on daemon restart.
+When routed DHCP is enabled, assign static addresses outside the DHCP pool:
+the daemon does not detect conflicts with static assignments.
+An external DHCP server on a routed L2 domain must advertise a suitable subnet,
+gateway, and DNS server.
+.PP
+Select subnets that do not overlap host, uplink, VPN, or other routes.
+NAT and routed subnets in named sections of the same process must not overlap.
+.SH CONFIGURATION
+Specify an INI-style file explicitly with
+.BR \-\-config .
+Use one
+.B key = value
+per line; whitespace around keys and values is ignored.
+Blank lines and lines beginning with
+.B #
+or
+.B ;
+are ignored.
+Values are literal: quotes and inline comments are not interpreted.
+Empty values, malformed lines, unknown keys, and duplicate keys are errors,
+except that
+.B tap
+can be repeated.
+.PP
+For one connection, settings may be flat or placed in an optional
+.B [bridgeanything]
+section.
+Supported keys are
+.BR mode ,
+.BR uplink ,
+.BR bridge ,
+.BR tap ,
+.BR tap\-owner ,
+.BR nat\-network ,
+.BR nat\-dns ,
+.BR routed\-network ,
+.BR routed\-dns ,
+and
+.BR routed\-dhcp .
+Their meanings and restrictions match the corresponding command-line options.
+.PP
+Alternatively, use one
+.B [bridge NAME]
+section per connection, up to 99 sections.
+Each requires an uplink, an existing up Linux bridge, and exactly one TAP.
+Section names must be unique.
+Bridge and TAP names must be distinct across sections and must not match any
+configured uplink.
+NAT and routed subnets must not overlap.
+Named sections cannot be mixed with flat settings or a
+.B [bridgeanything]
+section.
+.PP
+Named sections also accept
+.BI group " = NAME"
+to connect bridges as described under
+.BR "L2 GROUPS" .
+Section and group names contain 1 to 15 ASCII letters, digits, underscores,
+hyphens, or periods.
+.PP
+Command-line setting overrides apply to the sole named section automatically,
+or to the section selected by
+.B \-\-section
+when there are multiple sections.
+All sections still run.
+Unspecified values remain from the file and the combined configuration must
+pass the normal validation rules.
+.SH L2 GROUPS
+Bridges with the same
+.B group
+name form one L2 domain through additional daemon-owned TAP ports.
+Frames are flooded between member bridges.
+A bridge without a group, or in a different group, is not connected through
+these group ports.
+Other network paths, including shared or interconnected uplinks, can still
+connect the bridges.
+.PP
+Groups can combine any modes, including NAT and routed mode.
+They do not provide spanning tree or loop prevention.
+Multiple active uplinks can create loops or join otherwise separate LANs;
+NAT, routed, and upstream networks can introduce competing DHCP servers.
+The operator must ensure a loop-free topology and coordinate DHCP, addressing,
+and routing.
+.SH EXAMPLES
+.SS Direct QEMU TAP on Wi-Fi
+Create a TAP owned by UID 1000, then attach QEMU to it:
+.PP
+.EX
+sudo bridgeanything \-\-mode wifi\-l2 \-\-uplink wlp2s0 \e
+  \-\-tap qtap0 \-\-tap\-owner 1000
+
+qemu-system-x86_64 \-m 1024 \e
+  \-netdev tap,id=net0,ifname=qtap0,script=no,downscript=no \e
+  \-device virtio-net-pci,netdev=net0
+.EE
+.PP
+Add the QEMU boot image and other required machine options separately.
+.SS Existing GNS3 bridge with NAT
+Create and bring up
+.B br0
+and attach the GNS3 guest interfaces separately, then run:
+.PP
+.EX
+sudo bridgeanything \-\-mode nat \-\-uplink wlp2s0 \e
+  \-\-bridge br0 \-\-tap ba0 \e
+  \-\-nat\-network 192.168.42.0/24 \-\-nat\-dns 9.9.9.9
+.EE
+.PP
+.B ba0
+is a private port owned by the daemon, not a guest TAP.
+.SS Routed subnet with static guests
+.EX
+sudo bridgeanything \-\-mode routed \-\-uplink wlp2s0 \e
+  \-\-bridge br0 \-\-tap ba0 \e
+  \-\-routed\-network 10.77.0.0/24 \-\-routed\-dhcp off
+.EE
+.PP
+Configure each guest with a unique address in 10.77.0.0/24, gateway
+10.77.0.1, and an appropriate DNS server.
+For example, if the host's uplink address is 192.0.2.10, a Linux upstream
+router could use:
+.PP
+.EX
+ip route add 10.77.0.0/24 via 192.0.2.10
+.EE
+.PP
+Use the real host and subnet addresses for the deployment.
+.SS Multiple grouped bridges
+.EX
+[bridge wifi]
+mode = wifi\-l2
+uplink = wlp2s0
+bridge = br0
+tap = ba0
+group = lab
+
+[bridge wired]
+mode = ethernet
+uplink = enp3s0
+bridge = br1
+tap = ba1
+group = lab
+
+[bridge isolated]
+mode = nat
+uplink = wlp2s0
+bridge = br2
+tap = ba2
+nat\-network = 192.168.42.0/24
+nat\-dns = 9.9.9.9
+.EE
+.PP
+Save this as, for example,
+.IR /etc/bridgeanything/lab.conf .
+The first two bridges share an L2 domain; the third has no group connection.
+Only use such a configuration after checking for loops and DHCP conflicts.
+An override applies to one section without disabling the others:
+.PP
+.EX
+sudo bridgeanything \-\-config /etc/bridgeanything/lab.conf \e
+  \-\-section isolated \-\-nat\-dns 1.1.1.1
+.EE
+.SH OPERATION
+Run as root or with the necessary
+.B CAP_NET_ADMIN
+and
+.B CAP_NET_RAW
+capabilities and access to
+.IR /dev/net/tun .
+NAT and routed modes must also be able to read and write the network
+namespace's IPv4 forwarding sysctl.
+The daemon does not configure NetworkManager or change uplink addresses.
+.PP
+NAT and routed modes enable IPv4 forwarding and create per-process nftables
+rules for the lifetime of the daemon.
+Existing firewall policies can still reject traffic.
+On normal shutdown the daemon removes its rules and owned TAP/TUN devices and
+restores the previous forwarding value.
+An uncatchable termination or crash can leave persistent TAPs, nftables rules,
+or the forwarding setting behind; inspect and clean up as needed.
+Forwarding is network-namespace-wide: avoid running separate NAT or routed
+daemon processes concurrently.
+Multiple NAT or routed sections in one process share forwarding-state
+management.
+.PP
+The supplied
+.B bridgeanything@.service
+template runs the daemon in the foreground with
+.IR /etc/bridgeanything/NAME.conf .
+After preparing the interfaces and configuration, an instance can be enabled:
+.PP
+.EX
+sudo systemctl daemon-reload
+sudo systemctl enable \-\-now bridgeanything@lab.service
+systemctl status bridgeanything@lab.service
+journalctl \-u bridgeanything@lab.service
+.EE
+.PP
+The service restarts on failure.
+.B network-online.target
+does not create a GNS3 bridge or guarantee a particular Wi-Fi connection is
+ready.
+The unit uses
+.BR Type=exec :
+systemd reports it started after exec, not after network initialization.
+The Debian package does not enable or start an instance and does not
+automatically stop or restart template instances during upgrade or removal.
+.SH SIGNALS
+.TP
+.BR SIGINT ", " SIGTERM
+Stop the daemon and perform normal cleanup.
+.SH EXIT STATUS
+.TP
+.B 0
+Successful help display or normal shutdown.
+.TP
+.B 1
+Invalid configuration or a fatal startup or runtime error.
+Some packet I/O and cleanup errors are reported as warnings without terminating
+the process.
+.SH FILES
+.TP
+.I /dev/net/tun
+Linux TAP/TUN device used by the daemon.
+.TP
+.I /etc/bridgeanything/NAME.conf
+Configuration path used by the optional systemd template instance
+.BR bridgeanything@NAME.service .
+The program itself does not load this file implicitly.
+.TP
+.I /usr/share/doc/bridgeanything/examples/lab.conf
+Example configuration provided by the Debian package.
+.SH AUTHOR
+Marcin Kwiatkowski <marcin@kwiatkowski.info.pl>
+.SH SEE ALSO
+.BR ip (8),
+.BR nft (8),
+.BR qemu-system-x86_64 (1),
+.BR systemctl (1),
+.BR systemd.service (5)
+.PP
+Project documentation: https://github.com/MarcinKwiatkowski81/BridgeAnything
