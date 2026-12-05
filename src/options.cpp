@@ -37,6 +37,7 @@ void print_usage(const char* program) {
         << "  nat        IPv4 DHCP + kernel routing/NAT over an uplink\n"
         << "  routed     IPv4 routing without NAT; upstream return route required\n"
         << "  --bridge   Add one daemon TAP port to an existing Linux bridge\n"
+        << "  --host-connectivity on|off  Manage host access to Wi-Fi bridge guests (default: off)\n"
         << "  --nat-network CIDR  NAT IPv4 network (default: 10.77.0.0/24)\n"
         << "  --nat-dns IP        DHCP DNS server (default: 1.1.1.1)\n"
         << "  --routed-network CIDR  Routed IPv4 network (default: 10.77.0.0/24)\n"
@@ -55,6 +56,7 @@ struct RawOptions {
     std::optional<std::string> routed_network;
     std::optional<std::string> routed_dns;
     std::optional<std::string> routed_dhcp;
+    std::optional<std::string> host_connectivity;
     std::optional<std::string> group;
 };
 
@@ -92,6 +94,7 @@ void set_raw_option(RawOptions& options, std::string_view key, const std::string
     else if (key == "routed-network") target = &options.routed_network;
     else if (key == "routed-dns") target = &options.routed_dns;
     else if (key == "routed-dhcp") target = &options.routed_dhcp;
+    else if (key == "host-connectivity") target = &options.host_connectivity;
     else if (key == "group") target = &options.group;
     else throw std::runtime_error("unknown option: " + std::string(key));
     if (reject_duplicate && target->has_value()) {
@@ -165,6 +168,7 @@ void apply_cli_options(RawOptions& raw, RawOptions cli) {
     if (cli.routed_network) raw.routed_network = std::move(cli.routed_network);
     if (cli.routed_dns) raw.routed_dns = std::move(cli.routed_dns);
     if (cli.routed_dhcp) raw.routed_dhcp = std::move(cli.routed_dhcp);
+    if (cli.host_connectivity) raw.host_connectivity = std::move(cli.host_connectivity);
 }
 
 Options make_options(RawOptions raw) {
@@ -206,6 +210,15 @@ Options make_options(RawOptions raw) {
         if (*raw.routed_dhcp == "on") options.routed_dhcp = true;
         else if (*raw.routed_dhcp == "off") options.routed_dhcp = false;
         else throw std::runtime_error("--routed-dhcp must be on or off");
+    }
+    if (raw.host_connectivity) {
+        if (*raw.host_connectivity == "on") options.host_connectivity = true;
+        else if (*raw.host_connectivity != "off") {
+            throw std::runtime_error("--host-connectivity must be on or off");
+        }
+        if (options.host_connectivity && (options.mode != Mode::wifi_l2 || !options.bridge)) {
+            throw std::runtime_error("--host-connectivity requires wifi-l2 and --bridge");
+        }
     }
     options.subnet = options.mode == Mode::routed
         ? ba::make_nat_config(raw.routed_network.value_or("10.77.0.0/24"),
@@ -267,7 +280,7 @@ std::vector<Options> parse_options(int argc, char** argv) {
         } else if (arg == "--mode" || arg == "--uplink" || arg == "--bridge" ||
                    arg == "--tap" || arg == "--nat-network" || arg == "--nat-dns" ||
                    arg == "--routed-network" || arg == "--routed-dns" ||
-                   arg == "--routed-dhcp" ||
+                   arg == "--routed-dhcp" || arg == "--host-connectivity" ||
                    arg == "--tap-owner") {
             set_raw_option(cli, std::string_view(arg).substr(2), value(), false);
             has_overrides = true;

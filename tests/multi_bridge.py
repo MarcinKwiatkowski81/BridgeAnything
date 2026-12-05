@@ -4,6 +4,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,7 @@ def stop(process, count):
     tables = command("nft", "list", "tables")
     assert f"ba_nat_{process.pid}" not in tables, tables
     assert f"ba_fwd_{process.pid}" not in tables, tables
+    return stderr
 
 
 def raw_socket(name):
@@ -240,7 +242,181 @@ def test_nat_and_routed_group(binary, path, env):
         stop(process, 2)
 
 
-def child(binary):
+def test_host_connectivity(binary, path, env):
+    config = os.path.join(path, "host.conf")
+    with open(config, "w", encoding="utf-8") as file:
+        file.write("mode=wifi-l2\nuplink=up0\nbridge=btest0\ntap=tap0\n"
+                   "host-connectivity=on\n")
+    command("ip", "route", "add", "198.18.0.43/32", "dev", "up0", "metric", "55")
+    command("ip", "route", "add", "203.0.113.0/24", "via", "198.18.0.254", "dev", "up0")
+    with open("/proc/sys/net/ipv4/ip_forward", "w", encoding="ascii") as file:
+        file.write("1")
+    process = start(binary, config, env)
+    mac = bytes.fromhex("020000000199")
+    peer_mac = bytes.fromhex(json.loads(command(
+        "ip", "-j", "link", "show", "dev", "peer0"))[0]["address"].replace(":", ""))
+    up_mac = bytes.fromhex(json.loads(command(
+        "ip", "-j", "link", "show", "dev", "up0"))[0]["address"].replace(":", ""))
+    bridge_mac = bytes.fromhex(json.loads(command(
+        "ip", "-j", "link", "show", "dev", "btest0"))[0]["address"].replace(":", ""))
+    try:
+        with raw_socket("guest0") as guest, raw_socket("peer0") as peer:
+            guest.send(udp_frame(mac, peer_mac, "198.18.0.42", "198.18.0.2", 12000, 12001))
+            receive_udp(peer, "198.18.0.42", "198.18.0.2", 12001)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                route = command("ip", "-j", "route", "show", "198.18.0.42/32")
+                if json.loads(route):
+                    break
+                time.sleep(0.05)
+            assert json.loads(route)[0]["dev"] == "btest0", route
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host:
+                host.bind(("198.18.0.1", 12002))
+                host.settimeout(3)
+                host.sendto(b"host-to-guest", ("198.18.0.42", 12003))
+                deadline = time.monotonic() + 3
+                request = None
+                while time.monotonic() < deadline:
+                    if not select.select([guest], [], [], deadline - time.monotonic())[0]:
+                        break
+                    frame = guest.recv(65536)
+                    if (len(frame) >= 42 and frame[12:14] == b"\x08\x06" and
+                            frame[20:22] == b"\x00\x01" and
+                            frame[38:42] == socket.inet_aton("198.18.0.42")):
+                        request = frame
+                        break
+                assert request is not None, "host ARP request not received"
+                reply = (request[6:12] + mac + b"\x08\x06" +
+                         struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) +
+                         mac + socket.inet_aton("198.18.0.42") +
+                         request[22:28] + request[28:32])
+                guest.send(reply)
+                receive_udp(guest, "198.18.0.1", "198.18.0.42", 12003)
+                guest.send(udp_frame(mac, bridge_mac, "198.18.0.42", "198.18.0.1",
+                                     12003, 12002))
+                data, _ = host.recvfrom(1024)
+                assert data == b"bridgeanything-nat-test", data
+
+            peer.send(udp_frame(peer_mac, up_mac, "198.18.0.2", "198.18.0.42",
+                                12004, 12005))
+            receive_udp(guest, "198.18.0.2", "198.18.0.42", 12005)
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and select.select(
+                    [guest], [], [], deadline - time.monotonic())[0]:
+                frame = guest.recv(65536)
+                assert not (len(frame) >= 42 and frame[12:14] == b"\x08\x00" and
+                            frame[26:30] == socket.inet_aton("198.18.0.2") and
+                            frame[30:34] == socket.inet_aton("198.18.0.42") and
+                            frame[36:38] == b"\x2e\xe5"), "duplicate UDP packet"
+            rules = command("nft", "list", "chain", "inet",
+                            f"ba_host_{process.pid}_0", "forward")
+            assert "counter packets 1" in rules, rules
+
+            for address in ("198.18.0.43", "198.18.0.1", "198.18.0.254", "203.0.113.1"):
+                guest.send(udp_frame(mac, peer_mac, address, "198.18.0.2", 12000, 12001))
+            time.sleep(0.5)
+            assert json.loads(command("ip", "-j", "route", "show", "198.18.0.43/32"))[0]["dev"] == "up0"
+            for address in ("198.18.0.1", "198.18.0.254", "203.0.113.1"):
+                assert not json.loads(command("ip", "-j", "route", "show", address + "/32"))
+    finally:
+        stderr = stop(process, 1)
+        assert "host connectivity for 198.18.0.43" in stderr, stderr
+        command("ip", "route", "delete", "198.18.0.43/32", "dev", "up0", "metric", "55")
+        command("ip", "route", "delete", "203.0.113.0/24")
+    assert not json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32"))
+    assert f"ba_host_{process.pid}_0" not in command("nft", "list", "tables")
+
+
+def test_host_route_replacement(binary, path, env):
+    config = os.path.join(path, "host.conf")
+    process = start(binary, config, env)
+    mac = bytes.fromhex("020000000199")
+    peer_mac = bytes.fromhex(json.loads(command(
+        "ip", "-j", "link", "show", "dev", "peer0"))[0]["address"].replace(":", ""))
+    replaced = False
+    try:
+        with raw_socket("guest0") as guest, raw_socket("peer0") as peer:
+            guest.send(udp_frame(mac, peer_mac, "198.18.0.42", "198.18.0.2", 12000, 12001))
+            receive_udp(peer, "198.18.0.42", "198.18.0.2", 12001)
+            command("ip", "route", "replace", "198.18.0.42/32",
+                    "dev", "btest0", "proto", "static")
+            replaced = True
+    finally:
+        stderr = stop(process, 1)
+        if replaced:
+            assert "retaining nftables table" in stderr, stderr
+            route = json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32"))
+            assert route and route[0]["protocol"] == "static", route
+            command("ip", "route", "delete", "198.18.0.42/32", "dev", "btest0",
+                    "proto", "static")
+            command("nft", "delete", "table", "inet", f"ba_host_{process.pid}_0")
+
+
+def test_host_expiry(binary, clock, path, env):
+    config = os.path.join(path, "host.conf")
+    fast_env = dict(env, LD_PRELOAD=clock)
+    fast_env["ASAN_OPTIONS"] = ":".join(filter(
+        None, (env.get("ASAN_OPTIONS"), "verify_asan_link_order=0")))
+    process = start(binary, config, fast_env)
+    mac = bytes.fromhex("020000000199")
+    peer_mac = bytes.fromhex(json.loads(command(
+        "ip", "-j", "link", "show", "dev", "peer0"))[0]["address"].replace(":", ""))
+    trigger = peer_mac + mac + b"\x88\xb5" + b"tick"
+    try:
+        with raw_socket("guest0") as guest, raw_socket("peer0") as peer:
+            guest.send(udp_frame(mac, peer_mac, "198.18.0.42", "198.18.0.2", 12000, 12001))
+            receive_udp(peer, "198.18.0.42", "198.18.0.2", 12001)
+            assert json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32"))
+            time.sleep(4.6)
+            guest.send(trigger)
+            deadline = time.monotonic() + 3
+            probe = None
+            while time.monotonic() < deadline:
+                if not select.select([guest], [], [], deadline - time.monotonic())[0]:
+                    break
+                frame = guest.recv(65536)
+                if (len(frame) >= 42 and frame[12:14] == b"\x08\x06" and
+                        frame[20:22] == b"\x00\x01" and frame[28:32] == b"\0" * 4 and
+                        frame[38:42] == socket.inet_aton("198.18.0.42")):
+                    probe = frame
+                    break
+            assert probe is not None, "guest keepalive probe not received"
+            reply = (probe[6:12] + mac + b"\x08\x06" +
+                     struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) +
+                     mac + socket.inet_aton("198.18.0.42") + probe[6:12] + b"\0" * 4)
+            guest.send(reply)
+            time.sleep(2.5)
+            guest.send(trigger)
+            time.sleep(0.05)
+            assert json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32")), \
+                "responsive guest route expired"
+            time.sleep(6.5)
+            guest.send(trigger)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if not json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32")):
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("unresponsive guest route did not expire")
+            guest.send(udp_frame(mac, peer_mac, "198.18.0.42", "198.18.0.2", 12000, 12001))
+            receive_udp(peer, "198.18.0.42", "198.18.0.2", 12001)
+            assert json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32")), \
+                "returning guest route was not restored"
+            bridge_mac = bytes.fromhex(json.loads(command(
+                "ip", "-j", "link", "show", "dev", "btest0"))[0]["address"].replace(":", ""))
+            time.sleep(3)
+            guest.send(udp_frame(mac, bridge_mac, "198.18.0.42", "198.18.0.1", 12003, 12002))
+            time.sleep(3.5)
+            guest.send(trigger)
+            time.sleep(0.1)
+            assert json.loads(command("ip", "-j", "route", "show", "198.18.0.42/32")), \
+                "host-only guest traffic did not refresh its route"
+    finally:
+        stop(process, 1)
+
+
+def child(binary, clock):
     make_topology(3)
     with tempfile.TemporaryDirectory() as path:
         env = dict(os.environ, PATH=path)
@@ -248,13 +424,16 @@ def child(binary):
         test_multiple_nat(binary, path, env)
         test_nat_and_routed_group(binary, path, env)
         test_partial_startup(binary, path, env)
+        test_host_connectivity(binary, path, env)
+        test_host_route_replacement(binary, path, env)
+        test_host_expiry(binary, clock, path, env)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--child":
-        child(sys.argv[2])
+        child(sys.argv[2], sys.argv[3])
     else:
-        unshare, binary = sys.argv[1:]
+        unshare, binary, clock = sys.argv[1:]
         if not all(shutil.which(name) for name in ("ip", "nft")) or not os.access(
                 "/dev/net/tun", os.R_OK | os.W_OK):
             print("SKIP: ip, nft, and /dev/net/tun are required")
@@ -263,4 +442,4 @@ if __name__ == "__main__":
             print("SKIP: unprivileged user/network namespaces are unavailable")
             sys.exit(77)
         sys.exit(subprocess.call([unshare, "-Urn", sys.executable, __file__,
-                                  "--child", os.path.abspath(binary)]))
+                                  "--child", os.path.abspath(binary), os.path.abspath(clock)]))

@@ -29,6 +29,7 @@ private:
         std::size_t tap_index{};
         ba::MacAddress mac{};
         Clock::time_point expires{};
+        Clock::time_point next_host_attempt{};
     };
 
     struct TapPort {
@@ -41,6 +42,7 @@ private:
     void add_epoll(int fd);
     void receive_tap(std::size_t tap_index, std::vector<std::uint8_t>& buffer);
     void receive_bridge_tap(std::vector<std::uint8_t>& buffer);
+    void receive_host_bridge(std::vector<std::uint8_t>& buffer);
     void receive_uplink(std::vector<std::uint8_t>& buffer);
     void receive_ip(std::vector<std::uint8_t>& buffer);
     void process_tap_frame(std::size_t tap_index, std::span<std::uint8_t> frame);
@@ -51,10 +53,11 @@ private:
     void process_ip_frame(std::size_t tap_index, std::span<std::uint8_t> frame,
                           const ba::EthernetView& ethernet);
     void process_uplink_frame(std::span<std::uint8_t> frame);
-    std::string ipv6_key(std::span<const std::uint8_t> bytes) const;
+    static ba::Ipv6VlanKey::addr_t ipv6_addr(std::span<const std::uint8_t> bytes);
     void learn_ipv6(std::span<const std::uint8_t> address, std::size_t tap_index,
-                    const ba::MacAddress& mac);
-    void learn_ip(std::uint32_t address, std::size_t tap_index, const ba::MacAddress& mac);
+                    const ba::MacAddress& mac, std::optional<std::uint16_t> vlan_id);
+    void learn_ip(std::uint32_t address, std::size_t tap_index, const ba::MacAddress& mac,
+                  std::optional<std::uint16_t> vlan_id);
     bool valid_guest_ip(std::uint32_t address) const;
     void send_ip_to_guest(std::span<const std::uint8_t> packet, const Guest& guest);
     void queue_for_neighbor(std::uint32_t address, std::span<const std::uint8_t> packet);
@@ -72,13 +75,16 @@ private:
     int uplink_fd_{-1};
     int uplink_index_{-1};
     int bridge_tap_fd_{-1};
+    int host_bridge_fd_{-1};
     std::string bridge_tap_name_;
     int epoll_fd_{-1};
     ba::MacAddress uplink_mac_{};
+    ba::MacAddress host_probe_mac_{};
     std::unique_ptr<IpResources> ip_;
+    std::unique_ptr<HostConnectivity> host_connectivity_;
     std::unordered_map<ba::MacAddress, std::size_t, ba::MacHash> mac_to_tap_;
-    std::unordered_map<std::uint32_t, Guest> ip_to_guest_;
-    std::unordered_map<std::string, Guest> ipv6_to_guest_;
+    std::unordered_map<ba::VlanKey, Guest, ba::VlanKeyHash> ip_to_guest_;
+    std::unordered_map<ba::Ipv6VlanKey, Guest, ba::Ipv6VlanKeyHash> ipv6_to_guest_;
     struct PendingNeighbor {
         std::vector<std::vector<std::uint8_t>> packets;
         Clock::time_point started;

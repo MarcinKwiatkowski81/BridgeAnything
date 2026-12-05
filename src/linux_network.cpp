@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/if_tun.h>
@@ -15,9 +16,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -387,6 +391,202 @@ void remove_persistent_tap(const std::string& name, unsigned int ifindex) noexce
     } catch (const std::exception& error) {
         std::cerr << "warning: failed to remove TAP " << name << ": " << error.what() << '\n';
     }
+}
+
+namespace {
+
+constexpr std::uint8_t host_route_protocol = 253;
+
+bool eligible_host_guest(std::uint32_t address, const std::string& uplink) {
+    if ((address >> 24U) == 0 || (address >> 24U) == 127 || address >= 0xe0000000U) {
+        return false;
+    }
+    ifaddrs* raw = nullptr;
+    if (getifaddrs(&raw) < 0) throw_errno("inspect host IPv4 addresses");
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> interfaces(raw, freeifaddrs);
+    bool on_link = false;
+    for (const ifaddrs* entry = raw; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET) continue;
+        const auto* ip = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
+        const auto local = ntohl(ip->sin_addr.s_addr);
+        if (address == local) return false;
+        if (uplink != entry->ifa_name || !entry->ifa_netmask ||
+            entry->ifa_netmask->sa_family != AF_INET) continue;
+        const auto* mask_addr = reinterpret_cast<const sockaddr_in*>(entry->ifa_netmask);
+        const auto mask = ntohl(mask_addr->sin_addr.s_addr);
+        const auto network = local & mask;
+        if (mask != 0 && (address & mask) == network &&
+            (mask >= 0xfffffffeU || (address != network && address != (network | ~mask)))) {
+            on_link = true;
+        }
+    }
+    if (!on_link) return false;
+
+    std::ifstream routes("/proc/net/route");
+    if (!routes) throw std::runtime_error("cannot inspect host IPv4 gateways");
+    std::string line;
+    std::getline(routes, line);
+    while (std::getline(routes, line)) {
+        std::istringstream fields(line);
+        std::string name, destination, gateway, flags, references, use, metric, mask;
+        if (!(fields >> name >> destination >> gateway >> flags >> references >> use >>
+              metric >> mask)) {
+            throw std::runtime_error("invalid /proc/net/route entry");
+        }
+        const auto parse_hex = [](const std::string& value) {
+            std::uint32_t parsed{};
+            const auto result = std::from_chars(value.data(), value.data() + value.size(),
+                                                parsed, 16);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
+                throw std::runtime_error("invalid address in /proc/net/route");
+            }
+            return parsed;
+        };
+        const auto raw_gateway = parse_hex(gateway);
+        if (raw_gateway != 0 && ntohl(raw_gateway) == address) return false;
+        if (parse_hex(mask) == 0xffffffffU && ntohl(parse_hex(destination)) == address) {
+            throw std::runtime_error("existing host route for " + format_ipv4_address(address));
+        }
+    }
+    if (routes.bad()) throw std::runtime_error("failed reading host IPv4 gateways");
+    return true;
+}
+
+bool route_uses_uplink(std::uint32_t address, unsigned int uplink) {
+    RouteRequest<rtmsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = RTM_GETROUTE;
+    request.body.rtm_family = AF_INET;
+    request.body.rtm_dst_len = 32;
+    request.body.rtm_flags = RTM_F_FIB_MATCH;
+    const auto destination = htonl(address);
+    add_route_attribute(request, RTA_DST, destination);
+    const auto response = send_route_request(request.header, "inspect guest route", RTM_NEWROUTE);
+    const auto offset = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(rtmsg)));
+    if (response.size() < offset) throw std::runtime_error("truncated route information");
+    rtmsg route{};
+    std::memcpy(&route, response.data() + NLMSG_HDRLEN, sizeof(route));
+    if (route.rtm_type != RTN_UNICAST || route.rtm_table != RT_TABLE_MAIN ||
+        route.rtm_dst_len == 32) return false;
+    const auto attributes = std::span(response).subspan(offset);
+    const auto output = find_route_attribute(attributes, RTA_OIF);
+    if (!output || output->size() != sizeof(unsigned int) ||
+        find_route_attribute(attributes, RTA_GATEWAY)) return false;
+    unsigned int output_index{};
+    std::memcpy(&output_index, output->data(), sizeof(output_index));
+    return output_index == uplink;
+}
+
+void change_guest_route(std::uint32_t address, unsigned int bridge, bool add) {
+    RouteRequest<rtmsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+    if (add) request.header.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
+    request.body.rtm_family = AF_INET;
+    request.body.rtm_dst_len = 32;
+    request.body.rtm_table = RT_TABLE_MAIN;
+    request.body.rtm_protocol = host_route_protocol;
+    request.body.rtm_scope = RT_SCOPE_LINK;
+    request.body.rtm_type = RTN_UNICAST;
+    const auto destination = htonl(address);
+    add_route_attribute(request, RTA_DST, destination);
+    add_route_attribute(request, RTA_OIF, bridge);
+    send_route_request(request.header, std::string(add ? "add" : "delete") +
+                       " host route for " + format_ipv4_address(address));
+}
+
+}  // namespace
+
+HostConnectivity::HostConnectivity(std::string uplink, std::string bridge, std::size_t index)
+    : uplink_(std::move(uplink)), bridge_(std::move(bridge)),
+      table_("ba_host_" + std::to_string(static_cast<unsigned long>(getpid())) +
+             "_" + std::to_string(index)),
+      uplink_index_(if_nametoindex(uplink_.c_str())),
+      bridge_index_(if_nametoindex(bridge_.c_str())) {
+    if (uplink_index_ == 0 || bridge_index_ == 0) {
+        throw std::runtime_error("host connectivity interface not found");
+    }
+    require_nft("create table inet " + table_ + "\n"
+                "add set inet " + table_ + " guests { type ipv4_addr; }\n"
+                "add chain inet " + table_ +
+                " forward { type filter hook forward priority -10; policy accept; }\n"
+                "add rule inet " + table_ + " forward iifname \"" + uplink_ +
+                "\" oifname \"" + bridge_ + "\" ip daddr @guests counter drop\n");
+}
+
+HostConnectivity::~HostConnectivity() {
+    bool failed = false;
+    while (!routes_.empty()) {
+        const auto address = routes_.begin()->first;
+        try {
+            remove(address);
+        } catch (const std::exception& error) {
+            std::cerr << "warning: host connectivity cleanup: " << error.what() << '\n';
+            routes_.erase(address);
+            failed = true;
+        }
+    }
+    if (failed) {
+        std::cerr << "warning: retaining nftables table " << table_
+                  << " because host route cleanup failed\n";
+        return;
+    }
+    try {
+        require_nft("delete table inet " + table_ + "\n");
+    } catch (const std::exception& error) {
+        std::cerr << "warning: failed to remove nftables table " << table_ << ": "
+                  << error.what() << '\n';
+    }
+}
+
+bool HostConnectivity::add(std::uint32_t address) {
+    if (contains(address)) return true;
+    if (routes_.contains(address)) remove(address);
+    if (!eligible_host_guest(address, uplink_)) return false;
+    if (!route_uses_uplink(address, uplink_index_)) {
+        throw std::runtime_error("existing route for " + format_ipv4_address(address) +
+                                 " does not use the on-link uplink");
+    }
+    const auto ip = format_ipv4_address(address);
+    auto [entry, inserted] = routes_.try_emplace(address);
+    if (!inserted) throw std::runtime_error("host guest resources already exist for " + ip);
+    try {
+        require_nft("add element inet " + table_ + " guests { " + ip + " }\n");
+        entry->second.filter = true;
+        change_guest_route(address, bridge_index_, true);
+        entry->second.route = true;
+    } catch (...) {
+        try {
+            remove(address);
+        } catch (const std::exception& error) {
+            std::cerr << "warning: failed to roll back host filter for " << ip << ": "
+                      << error.what() << '\n';
+        }
+        throw;
+    }
+    std::cerr << "host connectivity: added route for " << ip << " via " << bridge_ << '\n';
+    return true;
+}
+
+bool HostConnectivity::contains(std::uint32_t address) const {
+    const auto entry = routes_.find(address);
+    return entry != routes_.end() && entry->second.route;
+}
+
+void HostConnectivity::remove(std::uint32_t address) {
+    const auto entry = routes_.find(address);
+    if (entry == routes_.end()) return;
+    if (entry->second.route) {
+        change_guest_route(address, bridge_index_, false);
+        entry->second.route = false;
+        std::cerr << "host connectivity: removed route for " << format_ipv4_address(address) << '\n';
+    }
+    if (entry->second.filter) {
+        require_nft("delete element inet " + table_ + " guests { " +
+                    format_ipv4_address(address) + " }\n");
+        entry->second.filter = false;
+    }
+    routes_.erase(entry);
 }
 
 ForwardingState::ForwardingState() {

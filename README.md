@@ -101,7 +101,8 @@ per line; whitespace around keys and values is ignored. Blank
 lines and lines starting with `#` or `;` are ignored. Values are literal: quotes
 and inline comments are not interpreted. Supported keys match the long command
 line options: `mode`, `uplink`, `bridge`, `tap`, `tap-owner`, `nat-network`,
-`nat-dns`, `routed-network`, `routed-dns`, and `routed-dhcp`. Repeat `tap` for
+`nat-dns`, `routed-network`, `routed-dns`, `routed-dhcp`, and
+`host-connectivity`. Repeat `tap` for
 multiple direct TAPs. Other duplicate keys, unknown keys, empty values, and
 malformed lines are errors.
 
@@ -229,6 +230,50 @@ separate ports on `br0`. The daemon reads frames delivered to `ba0` by the
 kernel bridge and writes return frames back through the same TAP descriptor, so
 Linux bridge handles switching between GNS3 guests while BridgeAnything handles
 the uplink. The bridge must already exist and be up.
+
+### Host access to Wi-Fi bridge guests
+
+To enable IPv4 communication between the host and guests on the existing
+bridge, opt in with `--host-connectivity on`, or add `host-connectivity = on`
+to the relevant configuration section:
+
+```sh
+sudo bridgeanything --mode wifi-l2 --uplink wlp2s0 --bridge br0 --tap ba0 \
+  --host-connectivity on
+```
+
+This is off by default and is available only for `wifi-l2` with `--bridge`.
+Once a guest sends IPv4 or ARP traffic, the daemon learns its address, creates a
+host `/32` route to the bridge, and filters the duplicate kernel-forwarded
+`wlp2s0`-to-`br0` copy. Host-originated traffic and the daemon's normal Wi-Fi
+forwarding are not matched by that filter. The daemon does not enable or
+disable IPv4 forwarding for this feature.
+
+Only IPv4 addresses on a subnet configured on the uplink are considered; local
+host addresses, network/broadcast addresses, multicast, and gateways in the
+main route table are excluded. The selected route must be an on-link route
+through the uplink in the main table; destinations whose selected route is
+outside that table are not managed. Existing guest-specific routes are not
+replaced. In particular,
+remove any manually added guest `/32` route before enabling this feature if
+you want the daemon to manage it. Address discovery requires guest traffic and
+is not an authentication mechanism: **only enable this on a trusted bridge**,
+as a guest can spoof an address and influence host routing. DHCP changes are
+learned from subsequent guest traffic. Idle entries are probed with ARP and
+expire after ten minutes without a response or other observed guest traffic;
+devices that do not answer ARP probes may need to transmit again before host
+access works.
+Existing host firewall rules and reverse-path filtering may still affect
+connectivity.
+
+On normal shutdown, the daemon removes its own routes and nftables table. A
+forced termination or a failed cleanup can leave them behind. Inspect
+`ip -4 route show table main proto 253` and `nft list tables`; remove only
+verified stale routes and `ba_host_<pid>_<section-index>` tables belonging to
+that stopped instance. Protocol 253 is not exclusive to BridgeAnything. If a
+route is replaced with a different protocol or interface, the daemon leaves it
+intact and retains its filter table for manual inspection. A replacement with
+the same protocol, destination and interface cannot be distinguished reliably.
 
 The same topology can use `--mode nat` instead of `wifi-l2` to provide the
 daemon's private IPv4 DHCP/NAT network to all devices on `br0`.

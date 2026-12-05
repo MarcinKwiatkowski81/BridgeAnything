@@ -96,3 +96,16 @@ nat-dns = 9.9.9.9
     assert result.returncode == 1 and "--routed-dhcp must be on or off" in result.stderr
     result = invoke(config, "--section", "first", "--routed-dhcp", "off")
     assert result.returncode == 1 and "require --mode routed" in result.stderr
+
+    write("mode=wifi-l2\nuplink=up0\nbridge=br0\ntap=ba0\nhost-connectivity=on\n")
+    result = invoke(config)
+    assert result.returncode == 1 and "uplink interface not found" in result.stderr
+    result = invoke(config, "--host-connectivity", "maybe")
+    assert result.returncode == 1 and "--host-connectivity must be on or off" in result.stderr
+    result = invoke(config, "--mode", "ethernet")
+    assert result.returncode == 1 and "requires wifi-l2 and --bridge" in result.stderr
+    write("mode=wifi-l2\nuplink=up0\ntap=ba0\nhost-connectivity=on\n")
+    result = invoke(config)
+    assert result.returncode == 1 and "requires wifi-l2 and --bridge" in result.stderr
+    result = invoke(config, "--host-connectivity", "off")
+    assert result.returncode == 1 and "uplink interface not found" in result.stderr

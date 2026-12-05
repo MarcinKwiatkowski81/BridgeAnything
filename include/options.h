@@ -29,6 +29,7 @@ struct Options {
     std::optional<uid_t> tap_owner;
     ba::NatConfig subnet{ba::make_nat_config("10.77.0.0/24", "1.1.1.1")};
     bool routed_dhcp{true};
+    bool host_connectivity{false};
 };
 
 std::vector<Options> parse_options(int argc, char** argv);

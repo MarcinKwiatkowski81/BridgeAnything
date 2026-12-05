@@ -31,6 +31,40 @@ struct EthernetView {
     MacAddress source{};
     std::uint16_t ethertype{};
     std::size_t payload_offset{};
+    std::optional<std::uint16_t> vlan_id{};
+};
+
+struct VlanKey {
+    std::uint32_t ip{};
+    std::uint16_t vlan_id{};  // 0 = untagged
+
+    bool operator==(const VlanKey&) const noexcept = default;
+};
+
+struct VlanKeyHash {
+    std::size_t operator()(const VlanKey& key) const noexcept {
+        return std::hash<std::uint64_t>{}(
+            (static_cast<std::uint64_t>(key.ip) << 16U) |
+            static_cast<std::uint64_t>(key.vlan_id));
+    }
+};
+
+struct Ipv6VlanKey {
+    using addr_t = std::array<std::uint8_t, 16>;
+    addr_t addr{};
+    std::uint16_t vlan_id{};  // 0 = untagged
+
+    bool operator==(const Ipv6VlanKey&) const noexcept = default;
+};
+
+struct Ipv6VlanKeyHash {
+    std::size_t operator()(const Ipv6VlanKey& key) const noexcept {
+        std::size_t value = std::hash<std::uint16_t>{}(key.vlan_id);
+        for (const auto byte : key.addr) {
+            value = (value * 131U) ^ byte;
+        }
+        return value;
+    }
 };
 
 struct Ipv4View {
@@ -82,6 +116,8 @@ inline std::optional<EthernetView> parse_ethernet(std::span<const std::uint8_t> 
         if (frame.size() < ethernet_header_size + 4) {
             return std::nullopt;
         }
+        const std::uint16_t tci = read_be16(frame.data() + ethernet_header_size);
+        view.vlan_id = tci & 0x0fffU;
         view.ethertype = read_be16(frame.data() + ethernet_header_size + 2);
         view.payload_offset += 4;
     }

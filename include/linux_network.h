@@ -5,6 +5,8 @@
 #include <sys/types.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +25,31 @@ BridgeTap create_bridge_tap(const std::string& tap_name, const std::string& brid
 int open_packet_socket(const std::string& ifname, int ifindex, bool promiscuous);
 int create_persistent_tap(const std::string& name, std::optional<uid_t> owner);
 void remove_persistent_tap(const std::string& name, unsigned int ifindex) noexcept;
+
+class HostConnectivity {
+public:
+    HostConnectivity(std::string uplink, std::string bridge, std::size_t index);
+    ~HostConnectivity();
+    HostConnectivity(const HostConnectivity&) = delete;
+    HostConnectivity& operator=(const HostConnectivity&) = delete;
+
+    bool add(std::uint32_t address);
+    bool contains(std::uint32_t address) const;
+    void remove(std::uint32_t address);
+
+private:
+    struct GuestResources {
+        bool filter{false};
+        bool route{false};
+    };
+
+    std::string uplink_;
+    std::string bridge_;
+    std::string table_;
+    unsigned int uplink_index_{};
+    unsigned int bridge_index_{};
+    std::map<std::uint32_t, GuestResources> routes_;
+};
 
 class ForwardingState {
 public:

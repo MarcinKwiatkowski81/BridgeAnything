@@ -6,6 +6,7 @@
 #include <net/if_arp.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -59,6 +60,26 @@ BridgeDaemon::BridgeDaemon(Options options, std::size_t index,
                                                 index, std::move(forwarding),
                                                 options_.mode == Mode::nat);
         }
+        if (options_.host_connectivity) {
+            std::size_t generated = 0;
+            while (generated < host_probe_mac_.size()) {
+                const ssize_t count = getrandom(host_probe_mac_.data() + generated,
+                                                host_probe_mac_.size() - generated, 0);
+                if (count < 0) {
+                    if (errno == EINTR) continue;
+                    throw_errno("generate host connectivity probe MAC");
+                }
+                if (count == 0) throw std::runtime_error("short host probe MAC generation");
+                generated += static_cast<std::size_t>(count);
+            }
+            host_probe_mac_[0] = static_cast<std::uint8_t>((host_probe_mac_[0] | 2U) & 0xfeU);
+            host_connectivity_ = std::make_unique<HostConnectivity>(
+                options_.uplink, *options_.bridge, index);
+            const auto bridge_index = if_nametoindex(options_.bridge->c_str());
+            if (bridge_index == 0) throw std::runtime_error("host bridge interface not found");
+            host_bridge_fd_ = open_packet_socket(*options_.bridge,
+                                                  static_cast<int>(bridge_index), false);
+        }
 
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         if (epoll_fd_ < 0) throw_errno("epoll_create1");
@@ -66,6 +87,7 @@ BridgeDaemon::BridgeDaemon(Options options, std::size_t index,
             if (tap.socket_fd >= 0) add_epoll(tap.socket_fd);
         }
         if (bridge_tap_fd_ >= 0) add_epoll(bridge_tap_fd_);
+        if (host_bridge_fd_ >= 0) add_epoll(host_bridge_fd_);
         if (uplink_fd_ >= 0) add_epoll(uplink_fd_);
         if (ip_) add_epoll(ip_->fd());
         last_expire_ = Clock::now();
@@ -82,6 +104,9 @@ void BridgeDaemon::cleanup() noexcept {
     epoll_fd_ = -1;
     if (uplink_fd_ >= 0) close(uplink_fd_);
     uplink_fd_ = -1;
+    if (host_bridge_fd_ >= 0) close(host_bridge_fd_);
+    host_bridge_fd_ = -1;
+    host_connectivity_.reset();
     if (bridge_tap_fd_ >= 0) {
         close(bridge_tap_fd_);
         bridge_tap_fd_ = -1;
@@ -114,6 +139,8 @@ void BridgeDaemon::service() {
             receive_ip(buffer);
         } else if (fd == bridge_tap_fd_) {
             receive_bridge_tap(buffer);
+        } else if (fd == host_bridge_fd_) {
+            receive_host_bridge(buffer);
         } else if (fd == uplink_fd_) {
             receive_uplink(buffer);
         } else {
@@ -175,6 +202,38 @@ void BridgeDaemon::receive_bridge_tap(std::vector<std::uint8_t>& buffer) {
     }
 }
 
+void BridgeDaemon::receive_host_bridge(std::vector<std::uint8_t>& buffer) {
+    for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
+        sockaddr_ll source{};
+        socklen_t address_length = sizeof(source);
+        const ssize_t length = recvfrom(host_bridge_fd_, buffer.data(), buffer.size(), 0,
+                                        reinterpret_cast<sockaddr*>(&source), &address_length);
+        if (length < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (errno == EINTR) continue;
+            throw_errno("read host bridge packet");
+        }
+        if (length == 0 || source.sll_pkttype == PACKET_OUTGOING) continue;
+        const auto frame = std::span<const std::uint8_t>(
+            buffer.data(), static_cast<std::size_t>(length));
+        const auto ethernet = ba::parse_ethernet(frame);
+        if (!ethernet) continue;
+        std::optional<std::uint32_t> address;
+        if (ethernet->ethertype == ba::ethertype_arp) {
+            address = arp_protocol_address(frame, *ethernet, false);
+        } else if (ethernet->ethertype == ba::ethertype_ipv4) {
+            const auto ip = ba::parse_ipv4(frame, ethernet->payload_offset);
+            if (ip) address = ip->source;
+        }
+        if (!address) continue;
+        const ba::VlanKey hkey{*address, ethernet->vlan_id.value_or(0)};
+        const auto guest = ip_to_guest_.find(hkey);
+        if (guest != ip_to_guest_.end() && guest->second.mac == ethernet->source) {
+            guest->second.expires = Clock::now() + entry_lifetime;
+        }
+    }
+}
+
 void BridgeDaemon::receive_uplink(std::vector<std::uint8_t>& buffer) {
     for (std::size_t packets = 0; packets < max_packets_per_event; ++packets) {
         sockaddr_ll source{};
@@ -208,7 +267,8 @@ void BridgeDaemon::receive_ip(std::vector<std::uint8_t>& buffer) {
         if (!ip) continue;
         if (options_.mode == Mode::routed) {
             if (!valid_guest_ip(ip->destination)) continue;
-            const auto guest = ip_to_guest_.find(ip->destination);
+            const ba::VlanKey rkey{ip->destination, 0};
+            const auto guest = ip_to_guest_.find(rkey);
             if (guest != ip_to_guest_.end() && guest->second.expires > Clock::now()) {
                 send_ip_to_guest(packet.first(ip->total_length), guest->second);
             } else {
@@ -268,17 +328,30 @@ void BridgeDaemon::process_wifi_frame(
     if (ethernet.ethertype == ba::ethertype_arp &&
         frame.size() >= ethernet.payload_offset + 28) {
         const auto source_ip = arp_protocol_address(frame, ethernet, false);
-        if (source_ip && *source_ip != 0) {
-            learn_ip(*source_ip, tap_index, ethernet.source);
+        const auto target_ip = arp_protocol_address(frame, ethernet, true);
+        const auto* arp = frame.data() + ethernet.payload_offset;
+        if (host_connectivity_ && source_ip && target_ip && *target_ip == 0 &&
+            ba::read_be16(arp + 6) == ARPOP_REPLY &&
+            std::equal(host_probe_mac_.begin(), host_probe_mac_.end(), arp + 18) &&
+            std::equal(ethernet.source.begin(), ethernet.source.end(), arp + 8)) {
+            const ba::VlanKey pkey{*source_ip, ethernet.vlan_id.value_or(0)};
+            const auto guest = ip_to_guest_.find(pkey);
+            if (guest != ip_to_guest_.end() && guest->second.mac == ethernet.source) {
+                guest->second.expires = Clock::now() + entry_lifetime;
+            }
+            return;
         }
-        auto* arp = frame.data() + ethernet.payload_offset;
+        if (source_ip && *source_ip != 0) {
+            learn_ip(*source_ip, tap_index, ethernet.source, ethernet.vlan_id);
+        }
+        auto* writable_arp = frame.data() + ethernet.payload_offset;
         if (arp_protocol_address(frame, ethernet, true)) {
-            write_mac(arp + 8, uplink_mac_);
+            write_mac(writable_arp + 8, uplink_mac_);
         }
     } else if (ethernet.ethertype == ba::ethertype_ipv4) {
         const auto ip = ba::parse_ipv4(frame, ethernet.payload_offset);
         if (!ip) return;
-        if (ip->source != 0) learn_ip(ip->source, tap_index, ethernet.source);
+        if (ip->source != 0) learn_ip(ip->source, tap_index, ethernet.source, ethernet.vlan_id);
         const auto dhcp = parse_dhcp(frame, ethernet, *ip);
         if (dhcp && dhcp->op == 1 && dhcp->hlen == 6) {
             mac_to_tap_[dhcp->client_mac] = tap_index;
@@ -295,7 +368,7 @@ void BridgeDaemon::process_wifi_frame(
         const auto payload_length = ba::read_be16(frame.data() + offset + 4);
         if (payload_length > frame.size() - offset - 40) return;
         const auto source = std::span<const std::uint8_t>(frame.data() + offset + 8, 16);
-        learn_ipv6(source, tap_index, ethernet.source);
+        learn_ipv6(source, tap_index, ethernet.source, ethernet.vlan_id);
     } else if (!ba::is_multicast(ethernet.destination)) {
         return;
     }
@@ -323,7 +396,7 @@ void BridgeDaemon::process_ip_frame(
                 frame.data() + ethernet.payload_offset + 8, 6);
             ba::MacAddress mac{};
             std::copy(source_mac.begin(), source_mac.end(), mac.begin());
-            learn_ip(*source_ip, tap_index, mac);
+            learn_ip(*source_ip, tap_index, mac, std::nullopt);
         }
         if (*target_ip == options_.subnet.gateway &&
             (*source_ip != 0 || options_.mode == Mode::routed) &&
@@ -339,7 +412,7 @@ void BridgeDaemon::process_ip_frame(
     if (!ip) return;
     if (ip->source != 0 &&
         (options_.mode != Mode::routed || valid_guest_ip(ip->source))) {
-        learn_ip(ip->source, tap_index, ethernet.source);
+        learn_ip(ip->source, tap_index, ethernet.source, std::nullopt);
     }
 
     const auto dhcp = parse_dhcp(frame, ethernet, *ip);
@@ -363,7 +436,7 @@ void BridgeDaemon::process_ip_frame(
                     options_.subnet, options_.gateway_mac);
                 send_to_tap(tap_index, reply);
                 if (!invalid_requested_address) {
-                    learn_ip(*address, tap_index, dhcp->client_mac);
+                    learn_ip(*address, tap_index, dhcp->client_mac, std::nullopt);
                 }
             } else {
                 std::cerr << "DHCP address pool exhausted\n";
@@ -405,7 +478,8 @@ void BridgeDaemon::process_uplink_frame(std::span<std::uint8_t> frame) {
     if (ethernet->ethertype == ba::ethertype_arp) {
         const auto target_ip = arp_protocol_address(frame, *ethernet, true);
         if (target_ip) {
-            const auto guest = ip_to_guest_.find(*target_ip);
+            const ba::VlanKey key{*target_ip, ethernet->vlan_id.value_or(0)};
+            const auto guest = ip_to_guest_.find(key);
             if (guest != ip_to_guest_.end()) {
                 write_mac(frame.data(), guest->second.mac);
                 auto* arp = frame.data() + ethernet->payload_offset;
@@ -418,7 +492,8 @@ void BridgeDaemon::process_uplink_frame(std::span<std::uint8_t> frame) {
     if (ethernet->ethertype == ba::ethertype_ipv4) {
         const auto ip = ba::parse_ipv4(frame, ethernet->payload_offset);
         if (ip) {
-            const auto guest = ip_to_guest_.find(ip->destination);
+            const ba::VlanKey key{ip->destination, ethernet->vlan_id.value_or(0)};
+            const auto guest = ip_to_guest_.find(key);
             if (guest != ip_to_guest_.end()) {
                 write_mac(frame.data(), guest->second.mac);
                 send_to_tap(guest->second.tap_index, frame);
@@ -440,7 +515,9 @@ void BridgeDaemon::process_uplink_frame(std::span<std::uint8_t> frame) {
             if (payload_length <= frame.size() - offset - 40) {
                 const auto destination =
                     std::span<const std::uint8_t>(frame.data() + offset + 24, 16);
-                const auto guest = ipv6_to_guest_.find(ipv6_key(destination));
+                const ba::Ipv6VlanKey key{ipv6_addr(destination),
+                                          ethernet->vlan_id.value_or(0)};
+                const auto guest = ipv6_to_guest_.find(key);
                 if (guest != ipv6_to_guest_.end()) {
                     write_mac(frame.data(), guest->second.mac);
                     send_to_tap(guest->second.tap_index, frame);
@@ -451,31 +528,50 @@ void BridgeDaemon::process_uplink_frame(std::span<std::uint8_t> frame) {
     }
 }
 
-std::string BridgeDaemon::ipv6_key(std::span<const std::uint8_t> bytes) const {
-    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+ba::Ipv6VlanKey::addr_t BridgeDaemon::ipv6_addr(std::span<const std::uint8_t> bytes) {
+    ba::Ipv6VlanKey::addr_t result{};
+    std::copy_n(bytes.begin(), result.size(), result.begin());
+    return result;
 }
 
 void BridgeDaemon::learn_ipv6(std::span<const std::uint8_t> address, std::size_t tap_index,
-                const ba::MacAddress& mac) {
-    bool all_zero = std::all_of(address.begin(), address.end(),
-                                [](std::uint8_t byte) { return byte == 0; });
+                const ba::MacAddress& mac, std::optional<std::uint16_t> vlan_id) {
+    const bool all_zero = std::all_of(address.begin(), address.end(),
+                                      [](std::uint8_t byte) { return byte == 0; });
     if (!all_zero) {
-        ipv6_to_guest_[ipv6_key(address)] = Guest{tap_index, mac, Clock::now() + entry_lifetime};
+        const ba::Ipv6VlanKey key{ipv6_addr(address), vlan_id.value_or(0)};
+        ipv6_to_guest_[key] = Guest{tap_index, mac, Clock::now() + entry_lifetime};
     }
 }
 
-void BridgeDaemon::learn_ip(std::uint32_t address, std::size_t tap_index, const ba::MacAddress& mac) {
+void BridgeDaemon::learn_ip(std::uint32_t address, std::size_t tap_index,
+                             const ba::MacAddress& mac,
+                             std::optional<std::uint16_t> vlan_id) {
+    const ba::VlanKey key{address, vlan_id.value_or(0)};
     if (address == 0 || address == nat_broadcast_ip) return;
-    if (ip_to_guest_.size() >= max_ip_entries && !ip_to_guest_.contains(address)) {
+    if (ip_to_guest_.size() >= max_ip_entries && !ip_to_guest_.contains(key)) {
         expire_entries();
         if (ip_to_guest_.size() >= max_ip_entries) return;
     }
-    ip_to_guest_[address] = Guest{tap_index, mac, Clock::now() + entry_lifetime};
+    const auto now = Clock::now();
+    auto& guest = ip_to_guest_[key];
+    guest.tap_index = tap_index;
+    guest.mac = mac;
+    guest.expires = now + entry_lifetime;
+    if (host_connectivity_ && !host_connectivity_->contains(address) &&
+        now >= guest.next_host_attempt) {
+        guest.next_host_attempt = now + std::chrono::minutes(1);
+        try {
+            host_connectivity_->add(address);
+        } catch (const std::exception& error) {
+            std::cerr << "host connectivity for " << ba::format_ipv4_address(address)
+                      << ": " << error.what() << '\n';
+        }
+    }
     const auto pending = pending_neighbors_.find(address);
     if (pending != pending_neighbors_.end()) {
-        const auto guest = ip_to_guest_.find(address);
         for (const auto& packet : pending->second.packets) {
-            send_ip_to_guest(packet, guest->second);
+            send_ip_to_guest(packet, guest);
         }
         pending_neighbors_.erase(pending);
     }
@@ -541,9 +637,29 @@ void BridgeDaemon::expire_pending() {
 
 void BridgeDaemon::expire_entries() {
     const auto now = Clock::now();
-    std::erase_if(ip_to_guest_, [now](const auto& entry) {
-        return entry.second.expires <= now;
-    });
+    for (auto it = ip_to_guest_.begin(); it != ip_to_guest_.end();) {
+        if (it->second.expires <= now) {
+            if (host_connectivity_) {
+                try {
+                    host_connectivity_->remove(it->first.ip);
+                } catch (const std::exception& error) {
+                    std::cerr << "host connectivity cleanup for "
+                              << ba::format_ipv4_address(it->first.ip) << ": "
+                              << error.what() << '\n';
+                    ++it;
+                    continue;
+                }
+            }
+            it = ip_to_guest_.erase(it);
+        } else {
+            if (host_connectivity_ && host_connectivity_->contains(it->first.ip) &&
+                it->second.expires - now <= std::chrono::minutes(3)) {
+                send_to_tap(it->second.tap_index,
+                            make_arp_request(it->first.ip, 0, host_probe_mac_));
+            }
+            ++it;
+        }
+    }
     std::erase_if(ipv6_to_guest_, [now](const auto& entry) {
         return entry.second.expires <= now;
     });
@@ -566,9 +682,10 @@ void BridgeDaemon::send_to_tap(std::size_t tap_index, std::span<const std::uint8
         }
         return;
     }
+    const auto parsed = ba::parse_ethernet(frame);
     sockaddr_ll address{};
     address.sll_family = AF_PACKET;
-    address.sll_protocol = htons(ba::read_be16(frame.data() + 12));
+    address.sll_protocol = htons(parsed ? parsed->ethertype : ba::read_be16(frame.data() + 12));
     address.sll_ifindex = taps_[tap_index].ifindex;
     address.sll_halen = 6;
     std::memcpy(address.sll_addr, frame.data(), 6);
@@ -582,9 +699,10 @@ void BridgeDaemon::send_to_tap(std::size_t tap_index, std::span<const std::uint8
 
 void BridgeDaemon::send_to_uplink(std::span<const std::uint8_t> frame) {
     if (uplink_fd_ < 0 || frame.size() < ba::ethernet_header_size) return;
+    const auto parsed = ba::parse_ethernet(frame);
     sockaddr_ll address{};
     address.sll_family = AF_PACKET;
-    address.sll_protocol = htons(ba::read_be16(frame.data() + 12));
+    address.sll_protocol = htons(parsed ? parsed->ethertype : ba::read_be16(frame.data() + 12));
     address.sll_ifindex = uplink_index_;
     address.sll_halen = 6;
     std::memcpy(address.sll_addr, frame.data(), 6);

@@ -13,6 +13,8 @@ bridgeanything \- connect virtual machines and Linux bridges to network uplinks
 .IR INTERFACE ]
 .RB [ \-\-bridge
 .IR BRIDGE ]
+.RB [ \-\-host\-connectivity
+.BR on | off ]
 .RB [ \-\-tap
 .IR INTERFACE ]...
 .RB [ \-\-tap\-owner
@@ -48,6 +50,7 @@ one process; optional L2 groups connect selected bridges.
 .PP
 BridgeAnything uses Linux TAP, packet sockets, rtnetlink, and epoll.
 NAT and routed modes also use a TUN device and libnftables.
+Optional Wi-Fi host connectivity also uses libnftables.
 The daemon does not execute
 .BR ip (8)
 or
@@ -102,6 +105,48 @@ from the selected configuration section.
 Attach the daemon-owned TAP to an existing, up Linux bridge.
 Guest-facing interfaces must be separate ports on that bridge.
 Do not pass the daemon's private bridge TAP to QEMU.
+.TP
+.BI \-\-host\-connectivity " on|off"
+Manage host IPv4 access to learned guests on a trusted Wi-Fi bridge.
+The default is
+.BR off .
+This requires
+.B \-\-mode wifi\-l2
+and
+.BR \-\-bridge .
+For eligible guest addresses the daemon adds host /32 routes and filters the
+duplicate kernel-forwarded copy from the uplink to the bridge.
+It does not change IPv4 forwarding.
+Guest traffic is required for discovery; this is not authentication, and a
+guest can spoof an address and influence host routing.
+Do not enable it for untrusted guests.
+.IP
+Only addresses on an uplink IPv4 subnet are eligible; host addresses,
+network/broadcast addresses, multicast, and main-table gateways are excluded.
+The selected route must be an on-link route through the uplink in the main
+table; destinations whose selected route is outside that table are not managed.
+Existing guest-specific routes are not replaced.
+Remove manually configured guest /32 routes if the daemon should manage them.
+Idle guests are probed with ARP and entries expire after ten minutes without a
+response or other observed guest traffic.
+IPv6 is not supported by this feature.
+Existing host firewall rules and reverse-path filtering can still affect
+connectivity.
+.IP
+Normal shutdown removes owned routes and filter tables.
+Forced termination or failed cleanup can leave resources behind.
+Inspect
+.B ip \-4 route show table main proto 253
+and
+.BR "nft list tables" ;
+remove only verified stale routes and
+.B ba_host_<pid>_<section-index>
+tables belonging to the stopped instance.
+Protocol 253 is not exclusive to BridgeAnything.
+If a route is replaced with a different protocol or interface, the replacement
+is left intact and the filter table is retained for inspection.
+A replacement with the same protocol, destination and interface cannot be
+distinguished reliably.
 .TP
 .BI \-\-tap\-owner " UID"
 Assign the direct-mode TAPs to the numeric user ID UID, so that guest software
@@ -242,8 +287,9 @@ Supported keys are
 .BR nat\-dns ,
 .BR routed\-network ,
 .BR routed\-dns ,
+.BR routed\-dhcp ,
 and
-.BR routed\-dhcp .
+.BR host\-connectivity .
 Their meanings and restrictions match the corresponding command-line options.
 .PP
 Alternatively, use one

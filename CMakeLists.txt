@@ -35,13 +35,15 @@ if(BUILD_TESTING)
     endif()
     find_program(UNSHARE_EXECUTABLE unshare)
     if(Python3_Interpreter_FOUND AND UNSHARE_EXECUTABLE)
+        add_library(test_fast_clock SHARED tests/fast_clock.cpp)
         add_test(NAME nat_namespace
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/nat_namespace.py
                     ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>)
         set_tests_properties(nat_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
         add_test(NAME multi_bridge_namespace
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/multi_bridge.py
-                    ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>)
+                    ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>
+                    $<TARGET_FILE:test_fast_clock>)
         set_tests_properties(multi_bridge_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_test(NAME routed_namespace
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/routed_namespace.py
