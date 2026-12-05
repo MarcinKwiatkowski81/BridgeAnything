@@ -326,13 +326,48 @@ def run(binary):
             wait_until(lambda: "ba_switch_" not in command("nft", "list", "tables"))
 
 
+def run_console(binary, script):
+    with tempfile.TemporaryDirectory() as directory:
+        config, path = os.path.join(directory, "switch.yaml"), os.path.join(directory, "api.sock")
+        history = os.path.join(directory, "history")
+        with open(config, "w", encoding="utf-8") as file:
+            json.dump({"version": 1}, file)
+        process = start(binary, config, path)
+        try:
+            result = subprocess.run(
+                [sys.executable, script, "--socket", path, "--history-file", history],
+                input=("configure terminal\nbridge swcli stp off\ntap vmcli\n"
+                       "port vmcli bridge swcli pvid 10\n"
+                       "vlan vcli bridge swcli id 10 address 10.77.0.1/24\n"
+                       "show diff\ncommit\nshow running\nexit\nexit\n"),
+                capture_output=True, text=True, timeout=10)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert "Committed revision 1 (YAML saved)." in result.stdout
+            assert link("vmcli")["master"] == "swcli"
+            assert link("vcli")["linkinfo"]["info_data"]["id"] == 10
+            assert api(path)[1]["revision"] == 1
+            result = subprocess.run(
+                [sys.executable, script, "--socket", path, "--history-file", history],
+                input=("configure terminal\nno vlan vcli\nno port vmcli\nno tap vmcli\n"
+                       "no bridge swcli\ncommit\nexit\nexit\n"),
+                capture_output=True, text=True, timeout=10)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert api(path)[1]["bridges"] == []
+            assert subprocess.run(["ip", "link", "show", "dev", "swcli"], capture_output=True).returncode != 0
+        finally:
+            stop(process, path)
+
+
 if __name__ == "__main__":
     if sys.argv[1] != "--inside":
-        unshare, binary = sys.argv[1:]
+        unshare, binary, *extra = sys.argv[1:]
         if not all(shutil.which(name) for name in ("ip", "nft")) or not os.path.exists("/dev/net/tun"):
             sys.exit(77)
         probe = subprocess.run([unshare, "-Urn", "true"], capture_output=True)
         if probe.returncode:
             sys.exit(77)
-        sys.exit(subprocess.call([unshare, "-Urn", sys.executable, __file__, "--inside", binary]))
-    run(sys.argv[2])
+        sys.exit(subprocess.call([unshare, "-Urn", sys.executable, __file__, "--inside", binary, *extra]))
+    if len(sys.argv) > 3:
+        run_console(sys.argv[2], sys.argv[3])
+    else:
+        run(sys.argv[2])

@@ -18,7 +18,7 @@ Homepage: https://github.com/MarcinKwiatkowski81/BridgeAnything
 
 Package: bridgeanything
 Architecture: linux-any
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, ${shlibs:Depends}, python3 (>= 3.9)
 Description: Linux bridge and routing forwarder for virtual machines
  Connect QEMU, GNS3, and LXC guests to Wi-Fi or Ethernet using
  MAC translation, Ethernet forwarding, IPv4 NAT, or IPv4 routing.

@@ -41,6 +41,8 @@ if(BUILD_TESTING)
     add_test(NAME packet_tests COMMAND packet_tests)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME console_tests
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/console_tests.py)
         add_test(NAME config_cli
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/config_cli.py
                     $<TARGET_FILE:bridgeanything>)
@@ -65,12 +67,20 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/managed_namespace.py
                     ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>)
         set_tests_properties(managed_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME console_namespace
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/managed_namespace.py
+                    ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/bridgeanything-console.py)
+        set_tests_properties(console_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     endif()
 endif()
 
 install(TARGETS bridgeanything RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(PROGRAMS tools/bridgeanything-console.py DESTINATION ${CMAKE_INSTALL_BINDIR}
+        RENAME bridgeanything-console)
 install(FILES packaging/bridgeanything@.service
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
-install(FILES docs/bridgeanything.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(FILES docs/bridgeanything.1 docs/bridgeanything-console.1
+        DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 install(FILES debian/examples/switch.yaml
         DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/bridgeanything/examples)

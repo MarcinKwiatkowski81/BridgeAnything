@@ -1,0 +1,103 @@
+.TH BRIDGEANYTHING-CONSOLE 1 "December 2026" "BridgeAnything 0.1.0"
+.SH NAME
+bridgeanything-console \- interactive managed-switch console
+.SH SYNOPSIS
+.B bridgeanything-console
+.RB [ \-\-socket
+.IR PATH ]
+.RB [ \-\-history\-file
+.IR PATH ]
+.RB [ \-\-timeout
+.IR SECONDS ]
+.SH DESCRIPTION
+A Python 3.9+ console for the BridgeAnything managed-switch Unix REST API.
+It uses standard-library readline for line editing, arrow-key history,
+Ctrl-R search and Tab completion. No third-party Python packages are required.
+Run as the daemon's UID, normally root.
+It does not control legacy INI forwarding workers.
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+API socket, default /run/bridgeanything.sock.
+.TP
+.BI \-\-history\-file " PATH"
+Persistent history, default ~/.bridgeanything_history.
+The last 1000 commands are saved atomically with mode 0600.
+The parent directory must exist and be writable.
+The last session to exit wins when sharing a history file.
+.TP
+.BI \-\-timeout " SECONDS"
+Positive API timeout, default 30 seconds.
+.SH COMMANDS
+.TP
+.B configure terminal
+Snapshot running state and enter candidate configuration mode.
+.TP
+.B show running
+Fetch normalized live desired configuration. The alias is show state.
+show bridges, taps, ports, vlans, routes or policies displays a collection.
+.TP
+.B show candidate
+Display staged configuration without contacting the daemon.
+.TP
+.B show diff
+Display changes relative to the configuration-mode snapshot.
+.TP
+.B bridge NAME [stp on|off]
+Create/replace a candidate bridge; default STP is on.
+.TP
+.B tap NAME [owner UID]
+Create/replace a candidate TAP.
+.TP
+.B port IFACE bridge NAME [pvid VID] [tagged VID,VID]
+Create/replace a candidate port. PVID defaults to 0.
+Specify a nonzero PVID, tagged membership, or both.
+.TP
+.B vlan NAME bridge NAME id VID [address IPv4/PREFIX]
+Create/replace a candidate IPv4 VLAN interface.
+.TP
+.B route CIDR interface VLAN [gateway IPv4]
+Create/replace a candidate static route.
+.TP
+.B policy FROM to TO
+Allow directed IPv4 forwarding between candidate VLAN interfaces.
+.TP
+.B routing on|off
+Enable/disable candidate IPv4 routing.
+.TP
+.B no RESOURCE IDENTIFIER
+Remove a candidate bridge, tap, port or vlan by name, or route by CIDR.
+Use no policy FROM to TO for policies.
+Deletes do not cascade; remove dependent references before commit.
+.TP
+.B commit
+Apply and persist the entire candidate through one revision-checked API
+transaction. Remain in configuration mode.
+Failure retains candidate; stale revisions do not overwrite concurrent edits.
+.TP
+.B abort
+Discard candidate and return to operational mode.
+.TP
+.B end
+Leave clean configuration mode. Pending changes require commit or abort.
+.TP
+.B exit
+Leave clean configuration mode, or exit from operational mode.
+.TP
+.B help COMMAND
+Show command syntax. A question mark shows the command list.
+.SH NOTES
+Resource commands replace whole objects; omitted options revert to defaults.
+Running-state reads do not update a candidate's base revision.
+After revision conflict, abort and configure terminal again, then reapply edits.
+An interrupted or timed-out commit may have succeeded: inspect show running
+before retrying. Ctrl-C retains candidate; Ctrl-D exits and warns if discarding
+uncommitted changes.
+.PP
+Use sudo -H to keep root's console history in root's home.
+Commands are written in full, without IOS abbreviations.
+.SH EXIT STATUS
+0 for normal interactive exit or successful piped commands.
+1 for startup/history failure or any failed command with nonterminal input.
+.SH SEE ALSO
+.BR bridgeanything (1)

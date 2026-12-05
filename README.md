@@ -213,6 +213,74 @@ before its external TAP owner. The Wi-Fi interface itself is not a Linux
 bridge port. This preserves the existing QEMU/GNS3/LXC Wi-Fi path; managed
 mode by itself is a kernel switch, not Wi-Fi MAC translation.
 
+### Interactive Python console
+
+The installed `bridgeanything-console` connects to managed mode's Unix socket.
+It requires Python 3.9+ with standard-library `readline`; no pip packages are
+needed. It does not control legacy INI forwarding workers.
+
+```sh
+sudo -H bridgeanything-console --socket /run/bridgeanything.sock
+# From the source checkout:
+sudo -H python3 tools/bridgeanything-console.py --socket /run/bridgeanything.sock
+```
+
+Use Left/Right, Home/End, Backspace and Ctrl-A/Ctrl-E to edit a line, Up/Down
+to navigate history, Ctrl-R to search history, and Tab for command/`show`
+completion. `no` also completes candidate resource names. `?` and
+`help COMMAND` show syntax. Commands are written in full (no IOS abbreviations).
+History retains the last 1000 lines in `~/.bridgeanything_history`, atomically
+saved with mode `0600`; override with `--history-file PATH`. The last console
+to exit wins if multiple sessions share a history file. With `sudo -H`,
+history belongs to root rather than the invoking user's home.
+
+The operational prompt is `bridgeanything#`; `configure terminal` snapshots
+the current configuration and enters `bridgeanything(config)#`. Changes are
+local until `commit`, which applies a single full-state API transaction and
+persists YAML. For example, using unused resource names/subnets:
+
+```text
+configure terminal
+bridge lab0 stp off
+tap vm10 owner 1000
+tap vm20 owner 1000
+port vm10 bridge lab0 pvid 10
+port vm20 bridge lab0 pvid 20
+vlan lab0.10 bridge lab0 id 10 address 10.10.0.1/24
+vlan lab0.20 bridge lab0 id 20 address 10.20.0.1/24
+routing on
+policy lab0.10 to lab0.20
+policy lab0.20 to lab0.10
+show diff
+commit
+end
+show running
+exit
+```
+
+Use `port IFACE bridge NAME tagged 10,20` for a tagged-only trunk; combine
+`pvid` and different `tagged` IDs for a hybrid port. Static route syntax is
+`route CIDR interface VLAN [gateway IPv4]`. Resource commands create or replace
+the **whole candidate object**, including defaults for omitted options.
+`no bridge|tap|port|vlan NAME`, `no route CIDR` and `no policy FROM to TO`
+remove candidate objects. Remove references together before committing;
+the daemon validates the complete candidate and does not cascade deletions.
+
+`show candidate` displays staged configuration; `show diff` compares it with
+the original snapshot. `show running` (or `show state`) always fetches live
+desired state; `show bridges|taps|ports|vlans|routes|policies` shows a collection.
+Reading running state never replaces a pending candidate or its base revision.
+`abort` discards changes and leaves configuration mode. `exit`/`end` refuse to
+discard dirty candidates; Ctrl-D exits with an explicit discard warning.
+Ctrl-C retains the candidate and returns to the prompt.
+
+Failed commits retain the candidate. A stale API revision is rejected rather
+than overwriting concurrent edits: use `abort`, `configure terminal`, then
+reapply changes. If a commit is interrupted or times out, its outcome can be
+unknown; inspect `show running` before retrying. API timeout defaults to 30
+seconds (`--timeout SECONDS`). Piped commands are also accepted and return
+nonzero if any command fails; interactive errors are displayed at the prompt.
+
 ### Legacy INI configuration
 
 The daemon can load an explicitly specified INI-style file:
