@@ -9,20 +9,32 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NFTABLES REQUIRED IMPORTED_TARGET libnftables)
+find_package(yaml-cpp REQUIRED)
+find_package(nlohmann_json 3.9 REQUIRED)
 
 add_executable(bridgeanything
     src/main.cpp
     src/options.cpp
+    src/daemon_process.cpp
+    src/switch_config.cpp
+    src/managed_network.cpp
+    src/managed_switch.cpp
     src/linux_network.cpp
     src/protocol.cpp
     src/bridge_daemon.cpp
     src/bridge_manager.cpp)
 target_include_directories(bridgeanything PRIVATE include)
-target_link_libraries(bridgeanything PRIVATE PkgConfig::NFTABLES)
+target_link_libraries(bridgeanything PRIVATE PkgConfig::NFTABLES yaml-cpp nlohmann_json::nlohmann_json)
 target_compile_options(bridgeanything PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(switch_config_tests tests/switch_config_tests.cpp
+        src/switch_config.cpp src/linux_network.cpp)
+    target_include_directories(switch_config_tests PRIVATE include)
+    target_link_libraries(switch_config_tests PRIVATE PkgConfig::NFTABLES yaml-cpp nlohmann_json::nlohmann_json)
+    target_compile_options(switch_config_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+    add_test(NAME switch_config_tests COMMAND switch_config_tests)
     add_executable(packet_tests tests/packet_tests.cpp)
     target_include_directories(packet_tests PRIVATE include)
     target_compile_options(packet_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
@@ -49,6 +61,10 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/routed_namespace.py
                     ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>)
         set_tests_properties(routed_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME managed_namespace
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/managed_namespace.py
+                    ${UNSHARE_EXECUTABLE} $<TARGET_FILE:bridgeanything>)
+        set_tests_properties(managed_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 endif()
 
@@ -56,3 +72,5 @@ install(TARGETS bridgeanything RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES packaging/bridgeanything@.service
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
 install(FILES docs/bridgeanything.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(FILES debian/examples/switch.yaml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/bridgeanything/examples)

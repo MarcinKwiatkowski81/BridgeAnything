@@ -6,6 +6,16 @@ import tempfile
 
 binary = os.path.abspath(sys.argv[1])
 
+for arguments, expected in (
+    (["--api-socket", "/tmp/example.sock"], "requires --managed-config"),
+    (["--managed-config", "example.yaml", "--mode", "nat"], "cannot be combined"),
+    (["--mode", "nat", "--managed-config", "example.yaml"], "cannot be combined"),
+    (["--managed-config", "example.yaml", "--managed-config", "other.yaml"], "only be specified once"),
+    (["--managed-config", "same.yaml", "--api-socket", "same.yaml"], "paths must differ"),
+):
+    result = subprocess.run([binary, *arguments], capture_output=True, text=True)
+    assert result.returncode == 1 and expected in result.stderr, result.stderr
+
 
 def invoke(path, *args):
     return subprocess.run([binary, "--config", path, *args], text=True, capture_output=True)
@@ -109,3 +119,9 @@ nat-dns = 9.9.9.9
     assert result.returncode == 1 and "requires wifi-l2 and --bridge" in result.stderr
     result = invoke(config, "--host-connectivity", "off")
     assert result.returncode == 1 and "uplink interface not found" in result.stderr
+
+    result = invoke(config, "--host-connectivity", "off", "--daemon")
+    assert result.returncode == 1 and "uplink interface not found" in result.stderr
+    assert not result.stdout, result.stdout
+    result = invoke(config, "--daemon", "--daemon")
+    assert result.returncode == 1 and "--daemon may only be specified once" in result.stderr

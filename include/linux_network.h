@@ -25,6 +25,20 @@ BridgeTap create_bridge_tap(const std::string& tap_name, const std::string& brid
 int open_packet_socket(const std::string& ifname, int ifindex, bool promiscuous);
 int create_persistent_tap(const std::string& name, std::optional<uid_t> owner);
 void remove_persistent_tap(const std::string& name, unsigned int ifindex) noexcept;
+void run_nft_commands(const std::string& commands);
+unsigned int create_managed_bridge(const std::string& name, bool stp);
+unsigned int create_managed_vlan(const std::string& name, unsigned int parent, std::uint16_t id);
+void delete_managed_link(const std::string& name, unsigned int index, bool bridge);
+unsigned int managed_link_master(const std::string& name, unsigned int index);
+void change_managed_master(const std::string& name, unsigned int index,
+                           unsigned int expected, unsigned int master);
+void change_managed_vlan(const std::string& name, unsigned int index, std::uint16_t id,
+                         bool pvid, bool self, bool add);
+void change_managed_address(const std::string& name, unsigned int index,
+                            std::uint32_t address, unsigned int prefix, bool add);
+void change_managed_route(const std::string& name, unsigned int index,
+                          std::uint32_t destination, unsigned int prefix,
+                          std::optional<std::uint32_t> gateway, bool add);
 
 class HostConnectivity {
 public:

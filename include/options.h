@@ -6,6 +6,7 @@
 
 #include <sys/types.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,6 +33,14 @@ struct Options {
     bool host_connectivity{false};
 };
 
-std::vector<Options> parse_options(int argc, char** argv);
+struct ProgramOptions {
+    std::vector<Options> bridges;
+    bool daemon{false};
+    std::function<std::vector<Options>()> reload;
+    std::optional<std::string> managed_config;
+    std::optional<std::string> api_socket;
+};
+
+ProgramOptions parse_options(int argc, char** argv);
 
 }  // namespace bridgeanything::app

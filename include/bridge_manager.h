@@ -2,10 +2,10 @@
 
 #include "options.h"
 
-#include <vector>
+#include <functional>
 
 namespace bridgeanything::app {
 
-void run_bridges(std::vector<Options> options);
+void run_bridges(ProgramOptions options, const std::function<void()>& on_ready = {});
 
 }  // namespace bridgeanything::app

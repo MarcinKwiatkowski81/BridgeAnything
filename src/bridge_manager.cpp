@@ -1,4 +1,5 @@
 #include "bridge_manager.h"
+#include "managed_switch.h"
 #include "bridge_daemon.h"
 
 #include <signal.h>
@@ -33,6 +34,7 @@ public:
             sigemptyset(&mask);
             sigaddset(&mask, SIGINT);
             sigaddset(&mask, SIGTERM);
+            sigaddset(&mask, SIGUSR1);
             if (sigprocmask(SIG_BLOCK, &mask, nullptr) < 0) throw_errno("sigprocmask");
             signal_fd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
             if (signal_fd_ < 0) throw_errno("signalfd");
@@ -80,13 +82,14 @@ public:
     BridgeManager(const BridgeManager&) = delete;
     BridgeManager& operator=(const BridgeManager&) = delete;
 
-    void run() {
+    std::optional<std::vector<Options>> run(const std::function<void()>& on_ready,
+        const std::function<std::vector<Options>()>& reload) {
         std::cerr << "bridgeanything running: bridges=" << workers_.size() << '\n';
         std::array<epoll_event, 32> events{};
         std::vector<std::uint8_t> buffer(max_frame_size);
-        bool running = true;
+        if (on_ready) on_ready();
         auto last_tick = Clock::now();
-        while (running) {
+        while (true) {
             const int count = epoll_wait(epoll_fd_, events.data(),
                                          static_cast<int>(events.size()), 1000);
             if (count < 0) {
@@ -96,9 +99,33 @@ public:
             for (int i = 0; i < count; ++i) {
                 const int fd = events[static_cast<std::size_t>(i)].data.fd;
                 if (fd == signal_fd_) {
-                    signalfd_siginfo info{};
-                    if (read(signal_fd_, &info, sizeof(info)) ==
-                        static_cast<ssize_t>(sizeof(info))) running = false;
+                    bool restart = false;
+                    while (true) {
+                        signalfd_siginfo info{};
+                        const ssize_t length = read(signal_fd_, &info, sizeof(info));
+                        if (length < 0) {
+                            if (errno == EINTR) continue;
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            throw_errno("read manager signal");
+                        }
+                        if (length != static_cast<ssize_t>(sizeof(info))) {
+                            throw std::runtime_error("short manager signal read");
+                        }
+                        if (info.ssi_signo == SIGINT || info.ssi_signo == SIGTERM) {
+                            return std::nullopt;
+                        }
+                        if (info.ssi_signo == SIGUSR1) restart = true;
+                    }
+                    if (restart) {
+                        try {
+                            auto updated = reload();
+                            std::cerr << "SIGUSR1: restarting bridges with reloaded configuration\n";
+                            return updated;
+                        } catch (const std::exception& error) {
+                            std::cerr << "configuration reload rejected; keeping current bridges: "
+                                      << error.what() << '\n';
+                        }
+                    }
                 } else {
                     const auto worker = std::find_if(workers_.begin(), workers_.end(),
                         [fd](const auto& entry) { return entry->fd() == fd; });
@@ -171,9 +198,23 @@ private:
 
 }  // namespace
 
-void run_bridges(std::vector<Options> options) {
-    BridgeManager daemon(std::move(options));
-    daemon.run();
+void run_bridges(ProgramOptions options, const std::function<void()>& on_ready) {
+    if (options.managed_config) {
+        run_managed_switch(options, on_ready);
+        return;
+    }
+    bool first_start = true;
+    while (true) {
+        std::optional<std::vector<Options>> updated;
+        {
+            BridgeManager daemon(std::move(options.bridges));
+            updated = daemon.run(first_start ? on_ready : std::function<void()>{},
+                                  options.reload);
+        }
+        if (!updated) return;
+        options.bridges = std::move(*updated);
+        first_start = false;
+    }
 }
 
 }  // namespace bridgeanything::app

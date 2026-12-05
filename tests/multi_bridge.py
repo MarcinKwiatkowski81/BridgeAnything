@@ -28,7 +28,8 @@ def make_topology(count):
 
 
 def start(binary, config, env, *args):
-    process = subprocess.Popen([binary, "--config", config, *args], env=env, text=True,
+    command_line = [binary] + (["--config", config] if config else []) + list(args)
+    process = subprocess.Popen(command_line, env=env, text=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -416,6 +417,140 @@ def test_host_expiry(binary, clock, path, env):
         stop(process, 1)
 
 
+def wait_until(predicate, message):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError(message)
+
+
+def link_index(name):
+    result = subprocess.run(["ip", "-j", "link", "show", "dev", name],
+                            text=True, capture_output=True)
+    return json.loads(result.stdout)[0]["ifindex"] if result.returncode == 0 else None
+
+
+def process_exited(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as file:
+            return file.read().split(") ", 1)[1][0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
+def test_restart(binary, path, env, background):
+    config = os.path.join(path, "restart.conf")
+    with open(config, "w", encoding="utf-8") as file:
+        file.write("[bridge first]\nmode=nat\nuplink=up0\nbridge=btest0\ntap=tap0\n"
+                   "nat-network=10.91.0.0/24\ngroup=shared\n"
+                   "[bridge second]\nmode=nat\nuplink=up1\nbridge=btest1\ntap=tap1\n"
+                   "nat-network=10.91.1.0/24\ngroup=shared\n")
+    overrides = ("--section", "first", "--nat-dns", "9.9.9.9")
+    process = None
+    if background:
+        read_fd, write_fd = os.pipe()
+        try:
+            result = subprocess.run([binary, "--daemon", "--config", "restart.conf",
+                                     *overrides], cwd=path, env=env, text=True,
+                                    capture_output=True, pass_fds=(write_fd,),
+                                    preexec_fn=lambda: os.close(0), timeout=10)
+        finally:
+            os.close(write_fd)
+        try:
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.startswith("bridgeanything daemon started: pid="), result.stdout
+            pid = int(result.stdout.strip().split("=")[1])
+            assert select.select([read_fd], [], [], 1)[0], "inherited pipe not closed"
+            assert os.read(read_fd, 1) == b""
+        finally:
+            os.close(read_fd)
+    else:
+        process = start(binary, config, env, *overrides)
+        pid = process.pid
+    try:
+        if background:
+            assert os.getsid(pid) != pid
+            assert os.readlink(f"/proc/{pid}/cwd") == "/"
+            for fd in range(3):
+                assert os.readlink(f"/proc/{pid}/fd/{fd}") == "/dev/null"
+        original_index = link_index("tap0")
+        assert original_index is not None
+        assert link_index(f"bg{pid}x0") is not None
+        with open(config, "w", encoding="utf-8") as file:
+            file.write("unknown=invalid\n")
+        os.kill(pid, signal.SIGUSR1)
+        time.sleep(0.3)
+        assert not process_exited(pid), "invalid reload stopped the daemon"
+        assert link_index("tap0") == original_index, "invalid reload recreated the bridge"
+        with raw_socket("guest0") as guest:
+            guest.send(dhcp_request(bytes.fromhex("020000000177"), 1))
+            _, bootp, opts = receive_dhcp(guest, 2)
+            assert socket.inet_ntoa(bootp[16:20]) == "10.91.0.10"
+            assert socket.inet_ntoa(opts[6]) == "9.9.9.9"
+
+        with open(config, "w", encoding="utf-8") as file:
+            file.write("[bridge first]\nmode=nat\nuplink=up0\nbridge=btest0\ntap=tap0\n"
+                       "nat-network=10.92.0.0/24\nnat-dns=1.1.1.1\n")
+        os.kill(pid, signal.SIGUSR1)
+        wait_until(lambda: link_index("tap0") not in (None, original_index),
+                   "SIGUSR1 did not restart the bridge")
+        wait_until(lambda: "10.92.0.0/24" in command("nft", "list", "ruleset"),
+                   "new network was not configured")
+        assert link_index("tap1") is None, "removed section's TAP survived"
+        assert link_index(f"bg{pid}x0") is None, "removed group port survived"
+        assert link_index(f"bg{pid}x1") is None, "removed group port survived"
+        assert f"ba_nat_{pid}_1" not in command("nft", "list", "tables")
+        with raw_socket("guest0") as guest:
+            guest.send(dhcp_request(bytes.fromhex("020000000178"), 1))
+            _, bootp, opts = receive_dhcp(guest, 2)
+            assert socket.inet_ntoa(bootp[16:20]) == "10.92.0.10"
+            assert socket.inet_ntoa(opts[6]) == "9.9.9.9", "CLI override was lost"
+
+        previous_index = link_index("tap0")
+        os.kill(pid, signal.SIGUSR1)
+        wait_until(lambda: link_index("tap0") not in (None, previous_index),
+                   "second SIGUSR1 did not restart the bridge")
+        if not background:
+            with open(config, "a", encoding="utf-8") as file:
+                file.write("[bridge broken]\nmode=wifi-l2\nuplink=missing\n"
+                           "bridge=btest1\ntap=tap1\n")
+            os.kill(pid, signal.SIGUSR1)
+            _, stderr = process.communicate(timeout=10)
+            assert process.returncode == 1, stderr
+            assert "configuration reload rejected" in stderr, stderr
+            assert "bridge section broken: uplink interface not found" in stderr, stderr
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                stop(process, 2)
+        elif not process_exited(pid):
+            os.kill(pid, signal.SIGTERM)
+            try:
+                wait_until(lambda: process_exited(pid), "background daemon did not stop")
+            except AssertionError:
+                os.kill(pid, signal.SIGKILL)
+                raise
+    assert link_index("tap0") is None
+    assert link_index("tap1") is None
+    tables = command("nft", "list", "tables")
+    assert f"ba_nat_{pid}" not in tables and f"ba_fwd_{pid}" not in tables, tables
+
+
+def test_cli_restart(binary, env):
+    process = start(binary, None, env, "--mode", "wifi-l2", "--uplink", "up0",
+                    "--tap", "directtap")
+    try:
+        original_index = link_index("directtap")
+        process.send_signal(signal.SIGUSR1)
+        wait_until(lambda: link_index("directtap") not in (None, original_index),
+                   "CLI-only restart did not recreate the TAP")
+    finally:
+        stop(process, 0)
+    assert link_index("directtap") is None
+
+
 def child(binary, clock):
     make_topology(3)
     with tempfile.TemporaryDirectory() as path:
@@ -427,6 +562,9 @@ def child(binary, clock):
         test_host_connectivity(binary, path, env)
         test_host_route_replacement(binary, path, env)
         test_host_expiry(binary, clock, path, env)
+        test_restart(binary, path, env, False)
+        test_restart(binary, path, env, True)
+        test_cli_restart(binary, env)
 
 
 if __name__ == "__main__":

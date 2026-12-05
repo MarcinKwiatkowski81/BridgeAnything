@@ -4,12 +4,14 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/if_ether.h>
+#include <linux/if_bridge.h>
 #include <linux/if_packet.h>
 #include <linux/if_tun.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <nftables/libnftables.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -52,7 +54,7 @@ template <typename Body>
 struct RouteRequest {
     nlmsghdr header{};
     Body body{};
-    std::array<std::uint8_t, 64> attributes{};
+    std::array<std::uint8_t, 2048> attributes{};
 };
 
 template <typename Body, typename Value>
@@ -264,6 +266,198 @@ bool bridge_is_up(const std::string& name) {
 }
 
 }  // namespace
+
+namespace {
+
+void append_bytes(std::vector<std::uint8_t>& bytes, std::uint16_t type,
+                  std::span<const std::uint8_t> value) {
+    const auto offset = bytes.size();
+    const auto length = RTA_LENGTH(value.size());
+    bytes.resize(offset + RTA_ALIGN(length));
+    const rtattr attribute{static_cast<std::uint16_t>(length), type};
+    std::memcpy(bytes.data() + offset, &attribute, sizeof(attribute));
+    std::copy(value.begin(), value.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset + RTA_LENGTH(0)));
+}
+
+template<class T>
+void append_value(std::vector<std::uint8_t>& bytes, std::uint16_t type, const T& value) {
+    append_bytes(bytes, type, std::span(reinterpret_cast<const std::uint8_t*>(&value), sizeof(value)));
+}
+
+void append_text(std::vector<std::uint8_t>& bytes, std::uint16_t type, const std::string& value) {
+    append_bytes(bytes, type, std::span(reinterpret_cast<const std::uint8_t*>(value.c_str()), value.size() + 1));
+}
+
+template<class Body>
+void append_attributes(RouteRequest<Body>& request, const std::vector<std::uint8_t>& bytes) {
+    const auto offset = NLMSG_ALIGN(request.header.nlmsg_len);
+    if (offset + bytes.size() > sizeof(request)) throw std::runtime_error("managed rtnetlink request is too large");
+    std::memcpy(reinterpret_cast<std::uint8_t*>(&request) + offset, bytes.data(), bytes.size());
+    request.header.nlmsg_len = static_cast<std::uint32_t>(offset + bytes.size());
+}
+
+void check_managed_identity(const std::string& name, unsigned int index) {
+    if (index == 0 || if_nametoindex(name.c_str()) != index) {
+        throw std::runtime_error("managed interface disappeared or was replaced: " + name);
+    }
+}
+
+unsigned int create_managed_link(const std::string& name, const std::string& kind,
+    const std::vector<std::uint8_t>& data, std::optional<unsigned int> parent = {}) {
+    if (if_nametoindex(name.c_str()) != 0) throw std::runtime_error("interface already exists: " + name);
+    RouteRequest<ifinfomsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = RTM_NEWLINK;
+    request.header.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
+    request.body.ifi_family = AF_UNSPEC;
+    request.body.ifi_flags = IFF_UP;
+    request.body.ifi_change = IFF_UP;
+    std::vector<std::uint8_t> attributes, info;
+    append_text(attributes, IFLA_IFNAME, name);
+    if (kind == "bridge") {
+        // An explicit MAC prevents port changes from changing SVI gateway MACs.
+        std::array<std::uint8_t, 6> mac{};
+        std::size_t offset = 0;
+        while (offset < mac.size()) {
+            const auto count = getrandom(mac.data() + offset, mac.size() - offset, 0);
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                throw_errno("generate managed bridge MAC");
+            }
+            if (count == 0) throw std::runtime_error("cannot generate managed bridge MAC");
+            offset += static_cast<std::size_t>(count);
+        }
+        mac[0] = static_cast<std::uint8_t>((mac[0] & 0xfcU) | 0x02U);
+        append_bytes(attributes, IFLA_ADDRESS, mac);
+    }
+    if (parent) append_value(attributes, IFLA_LINK, *parent);
+    append_text(info, IFLA_INFO_KIND, kind);
+    append_bytes(info, IFLA_INFO_DATA | NLA_F_NESTED, data);
+    append_bytes(attributes, IFLA_LINKINFO | NLA_F_NESTED, info);
+    append_attributes(request, attributes);
+    send_route_request(request.header, "create managed " + kind + " " + name);
+    const auto index = if_nametoindex(name.c_str());
+    if (index == 0) throw std::runtime_error("managed interface was not created: " + name);
+    return index;
+}
+
+}  // namespace
+
+void run_nft_commands(const std::string& commands) { require_nft(commands); }
+
+unsigned int create_managed_bridge(const std::string& name, bool stp) {
+    std::vector<std::uint8_t> data;
+    append_value(data, IFLA_BR_VLAN_FILTERING, std::uint8_t{1});
+    append_value(data, IFLA_BR_VLAN_DEFAULT_PVID, std::uint16_t{0});
+    append_value(data, IFLA_BR_STP_STATE, std::uint32_t{stp ? 1U : 0U});
+    return create_managed_link(name, "bridge", data);
+}
+
+unsigned int create_managed_vlan(const std::string& name, unsigned int parent, std::uint16_t id) {
+    std::vector<std::uint8_t> data;
+    append_value(data, IFLA_VLAN_ID, id);
+    return create_managed_link(name, "vlan", data, parent);
+}
+
+unsigned int managed_link_master(const std::string& name, unsigned int index) {
+    check_managed_identity(name, index);
+    RouteRequest<ifinfomsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = RTM_GETLINK;
+    request.body.ifi_family = AF_UNSPEC;
+    request.body.ifi_index = static_cast<int>(index);
+    const auto response = send_route_request(request.header, "inspect managed interface " + name, RTM_NEWLINK);
+    const auto offset = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(ifinfomsg)));
+    if (response.size() < offset) throw std::runtime_error("truncated managed link response");
+    const auto master = find_route_attribute(std::span(response).subspan(offset), IFLA_MASTER);
+    if (!master) return 0;
+    if (master->size() != sizeof(unsigned int)) throw std::runtime_error("invalid managed master attribute");
+    unsigned int result{};
+    std::memcpy(&result, master->data(), sizeof(result));
+    return result;
+}
+
+void change_managed_master(const std::string& name, unsigned int index,
+                           unsigned int expected, unsigned int master) {
+    if (managed_link_master(name, index) != expected) {
+        throw std::runtime_error("refusing to move interface with unexpected master: " + name);
+    }
+    set_link_master(index, master, name);
+}
+
+void delete_managed_link(const std::string& name, unsigned int index, bool bridge) {
+    check_managed_identity(name, index);
+    if (managed_link_master(name, index) != 0) {
+        throw std::runtime_error("refusing to delete managed interface moved to another bridge: " + name);
+    }
+    if (bridge) {
+        const auto free_names = [](struct if_nameindex* names) { if_freenameindex(names); };
+        const std::unique_ptr<struct if_nameindex, decltype(free_names)> names(if_nameindex(), free_names);
+        if (!names) throw_errno("inspect bridge ports");
+        for (const auto* entry = names.get(); entry->if_index != 0; ++entry) {
+            if (managed_link_master(entry->if_name, entry->if_index) == index) {
+                throw std::runtime_error("refusing to delete bridge with remaining ports: " + name);
+            }
+        }
+    }
+    delete_link(index, name);
+}
+
+void change_managed_vlan(const std::string& name, unsigned int index, std::uint16_t id,
+                         bool pvid, bool self, bool add) {
+    check_managed_identity(name, index);
+    RouteRequest<ifinfomsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = add ? RTM_SETLINK : RTM_DELLINK;
+    request.body.ifi_family = AF_BRIDGE;
+    request.body.ifi_index = static_cast<int>(index);
+    std::vector<std::uint8_t> data, attributes;
+    if (self) append_value(data, IFLA_BRIDGE_FLAGS, std::uint16_t{BRIDGE_FLAGS_SELF});
+    const bridge_vlan_info info{static_cast<std::uint16_t>(
+        pvid ? BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED : 0), id};
+    append_value(data, IFLA_BRIDGE_VLAN_INFO, info);
+    append_bytes(attributes, IFLA_AF_SPEC | NLA_F_NESTED, data);
+    append_attributes(request, attributes);
+    send_route_request(request.header, std::string(add ? "add" : "remove") + " VLAN membership on " + name);
+}
+
+void change_managed_address(const std::string& name, unsigned int index,
+                            std::uint32_t address, unsigned int prefix, bool add) {
+    check_managed_identity(name, index);
+    RouteRequest<ifaddrmsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = add ? RTM_NEWADDR : RTM_DELADDR;
+    if (add) request.header.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
+    request.body.ifa_family = AF_INET;
+    request.body.ifa_prefixlen = static_cast<std::uint8_t>(prefix);
+    request.body.ifa_scope = RT_SCOPE_UNIVERSE;
+    request.body.ifa_index = index;
+    const auto value = htonl(address);
+    add_route_attribute(request, IFA_LOCAL, value);
+    add_route_attribute(request, IFA_ADDRESS, value);
+    send_route_request(request.header, std::string(add ? "add" : "remove") + " managed IPv4 address on " + name);
+}
+
+void change_managed_route(const std::string& name, unsigned int index,
+                          std::uint32_t destination, unsigned int prefix,
+                          std::optional<std::uint32_t> gateway, bool add) {
+    check_managed_identity(name, index);
+    RouteRequest<rtmsg> request{};
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(request.body));
+    request.header.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+    if (add) request.header.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
+    request.body.rtm_family = AF_INET;
+    request.body.rtm_dst_len = static_cast<std::uint8_t>(prefix);
+    request.body.rtm_table = RT_TABLE_MAIN;
+    request.body.rtm_protocol = 252;
+    request.body.rtm_scope = gateway ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
+    request.body.rtm_type = RTN_UNICAST;
+    const auto value = htonl(destination);
+    add_route_attribute(request, RTA_DST, value);
+    add_route_attribute(request, RTA_OIF, index);
+    if (gateway) add_route_attribute(request, RTA_GATEWAY, htonl(*gateway));
+    send_route_request(request.header, std::string(add ? "add" : "remove") + " managed IPv4 route");
+}
 
 BridgeTap create_bridge_tap(const std::string& tap_name, const std::string& bridge_name) {
     const unsigned int bridge_index = if_nametoindex(bridge_name.c_str());

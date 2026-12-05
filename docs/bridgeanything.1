@@ -3,6 +3,7 @@
 bridgeanything \- connect virtual machines and Linux bridges to network uplinks
 .SH SYNOPSIS
 .B bridgeanything
+.RB [ \-\-daemon ]
 .RB [ \-\-config
 .IR FILE ]
 .RB [ \-\-section
@@ -31,14 +32,23 @@ bridgeanything \- connect virtual machines and Linux bridges to network uplinks
 .BR on | off ]
 .PP
 .B bridgeanything
+.RB [ \-\-daemon ]
+.BI \-\-managed\-config " FILE.yaml"
+.RB [ \-\-api\-socket
+.IR PATH ]
+.PP
+.B bridgeanything
 .RB [ \-h | \-\-help ]
 .SH DESCRIPTION
-BridgeAnything is a Linux network forwarder for QEMU, GNS3, and other
+BridgeAnything is a Linux network forwarder for QEMU, GNS3, LXC, and other
 TAP-connected guests.
 It connects guest interfaces, or an existing Linux bridge, to an uplink using
 Wi-Fi station MAC translation, Ethernet forwarding, IPv4 NAT, or IPv4 routing
 without NAT.
-It runs in the foreground and logs to standard error.
+By default it runs in the foreground and logs to standard error.
+With
+.BR \-\-daemon ,
+it detaches and sends runtime messages to syslog.
 .PP
 In direct TAP mode, one or more TAP interfaces are created for guest use.
 With
@@ -51,15 +61,43 @@ one process; optional L2 groups connect selected bridges.
 BridgeAnything uses Linux TAP, packet sockets, rtnetlink, and epoll.
 NAT and routed modes also use a TUN device and libnftables.
 Optional Wi-Fi host connectivity also uses libnftables.
+Managed mode uses VLAN-aware kernel bridges, IPv4 VLAN interfaces, static
+routes, and a local Unix-socket API with persistent YAML.
 The daemon does not execute
 .BR ip (8)
 or
 .BR nft (8).
 .SH OPTIONS
 .TP
+.BI \-\-managed\-config " FILE.yaml"
+Run an API-controlled VLAN switch/router using an existing regular YAML file.
+Exclusive with all legacy configuration/bridge options; compatible with
+.BR \-\-daemon .
+SIGUSR1 reconciles edited YAML without restarting unaffected links.
+See
+.BR "MANAGED SWITCH" .
+.TP
+.BI \-\-api\-socket " PATH"
+Unix REST/JSON socket for managed mode, default
+.IR /run/bridgeanything.sock .
+Requires
+.BR \-\-managed\-config .
+The socket has mode 0600; an existing path is not overwritten.
+.TP
+.B \-\-daemon
+Run in the background using a double fork and a new session.
+The launching command waits for all bridges to initialize, prints the daemon
+PID on success, and exits with status 0.
+Startup failures are reported to the terminal with status 1.
+Later runtime errors go to syslog and cannot change the launcher's exit status.
+This process-wide flag applies to all named sections and is not a
+configuration-file key.
+Do not use it with the supplied systemd unit.
+.TP
 .BI \-\-config " FILE"
 Read settings from FILE.
 There is no implicit configuration file or automatic reload.
+Send SIGUSR1 to reread this file and restart all bridges.
 Command-line options override file values regardless of their position
 relative to this option; see
 .BR CONFIGURATION .
@@ -447,6 +485,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable \-\-now bridgeanything@lab.service
 systemctl status bridgeanything@lab.service
 journalctl \-u bridgeanything@lab.service
+sudo systemctl reload bridgeanything@lab.service
 .EE
 .PP
 The service restarts on failure.
@@ -458,14 +497,150 @@ The unit uses
 systemd reports it started after exec, not after network initialization.
 The Debian package does not enable or start an instance and does not
 automatically stop or restart template instances during upgrade or removal.
+.PP
+.B systemctl reload
+sends SIGUSR1 and returns after the signal is sent, not after restart completes.
+Check the journal for completion or errors.
+.PP
+For standalone background operation, use
+.BR \-\-daemon .
+The daemon changes its working directory to /, sets umask 027, closes inherited
+file descriptors, and redirects standard input, output, and error to /dev/null.
+Runtime messages go to syslog with identifier
+.B bridgeanything
+and facility
+.BR daemon .
+On journald systems, view them with
+.BR "journalctl \-t bridgeanything" .
+Stop the reported PID with
+.BR "kill \-TERM PID" .
+No PID file or automatic restart is provided; use systemd for supervision.
+.SH MANAGED SWITCH
+The YAML file requires
+.B version: 1
+and accepts
+.BR revision ,
+.BR routing ,
+.BR bridges ,
+.BR taps ,
+.BR ports ,
+.BR vlans ,
+.BR routes ,
+and
+.BR policies .
+Revision defaults to 0, routing to false, and resource lists to empty.
+Unknown fields, duplicates and invalid references are rejected.
+A packaged example is available at
+.IR /usr/share/doc/bridgeanything/examples/switch.yaml .
+.PP
+Bridges have a name and optional boolean stp (default true).
+They always use VLAN filtering and default PVID 0.
+TAPs have a name and optional owner_uid.
+Ports explicitly attach an existing interface or an owned TAP to an owned
+bridge, with pvid and/or tagged_vlans.
+PVID supplies native/untagged egress; tagged_vlans supplies trunk membership.
+VLAN IDs range from 1 to 4094; the PVID cannot also be listed as tagged.
+STP convergence may delay forwarding.
+.PP
+VLAN objects have name, bridge, id and optional IPv4 host-CIDR address.
+They create VLAN interfaces for host/gateway access; gateway subnets must not
+overlap. Static routes have network-CIDR destination, owned VLAN interface,
+and optional on-link gateway.
+Routing policies have from/to VLAN interface names.
+With routing enabled, forwarding involving managed VLAN interfaces is
+default-deny except for explicit directed IPv4 policies.
+Add both directions to allow replies. Other host firewalls may still deny
+traffic; host input/output is not filtered.
+Managed VLAN IPv6 forwarding is denied.
+No dynamic routing protocols, DHCP or NAT are provided by managed mode.
+.PP
+The API supports GET /v1/state and PUT /v1/state, plus POST/DELETE on
+/v1/bridges, /v1/taps, /v1/ports, /v1/vlans, /v1/routes and /v1/policies.
+GET returns normalized desired configuration with a quoted revision ETag.
+PUT replaces the entire state; POST adds one resource object.
+DELETE takes JSON identifier fields only: name for bridges/TAPs/VLANs,
+interface for ports, destination for routes, or from/to for policies.
+Remove dependent references together using PUT; deletes do not cascade.
+Every write requires Content-Type: application/json and If-Match with the
+exact quoted revision. Successful writes return full state and increment it.
+Missing If-Match returns 428, conflicts 412, invalid bodies 400,
+resource/kernel conflicts 409, persistence failures 500, and unknown
+endpoints/resources 404. Errors have JSON error bodies.
+.PP
+For example:
+.nf
+sudo curl \-\-unix-socket /run/bridgeanything.sock \e
+  http://localhost/v1/state
+sudo curl \-\-unix-socket /run/bridgeanything.sock \e
+  \-X POST http://localhost/v1/policies \e
+  \-H 'Content-Type: application/json' \e
+  \-H 'If-Match: "0"' \e
+  \-d '{"from":"sw0.10","to":"sw0.20"}'
+.fi
+Use the current revision from GET rather than a fixed value in automation.
+.PP
+The Unix socket is accessible to the daemon UID (normally root); there is
+no TCP API. Headers are limited to 8 KiB, JSON/YAML documents to 256 KiB,
+nesting to 16 levels, clients to 16, and each request/response phase to 10
+seconds. Content-Length framing is required for writes.
+Chunking, persistent connections, and pipelining are unsupported.
+.PP
+Updates reconcile changed resources and stage restrictive firewall rules;
+routed traffic may be briefly interrupted. Kernel changes are not globally
+atomic. Failure rolls back runtime; persistence failure also restores YAML
+if replacement occurred. Rollback failure is fatal and logged.
+Successful persistence retains file owner/group, sets mode 0600 and loses
+comments/formatting. Use an administrator-owned directory permitting atomic
+replacement, and coordinate manual edits with API clients.
+Rejected SIGUSR1 edits leave runtime unchanged but remain on disk.
+.PP
+Only daemon-created bridges/TAPs/VLANs are deleted.
+Existing ports must be unenslaved and retain their link state and addresses;
+they are detached, never deleted. Remove port configuration before another
+tool removes its interface. Replaced/moved links and bridges with unknown
+external ports are not silently deleted. Changing host management interfaces
+requires planning address/route migration.
+IPv4 forwarding is namespace-wide and restored on shutdown; coordinate with
+other routing/NAT services rather than running independent state managers.
+.PP
+SIGTERM/SIGINT clean up owned resources and retain YAML for the next start.
+There is no automatic ownership adoption after SIGKILL, power loss, or
+external changes. Inspect and remove only confirmed orphan resources before
+restarting. The managed nftables table is named ba_switch_PID.
+For Wi-Fi, run a separate legacy forwarder in direct TAP mode, then explicitly
+attach its existing TAP as a managed VLAN port; do not enslave the Wi-Fi
+interface itself. Stop managed mode before the external TAP owner.
 .SH SIGNALS
 .TP
 .BR SIGINT ", " SIGTERM
 Stop the daemon and perform normal cleanup.
+.TP
+.B SIGUSR1
+In managed mode, reload YAML through the same revisioned transaction as API
+updates, preserving unaffected links; see
+.BR "MANAGED SWITCH" .
+.IP
+In legacy mode:
+Reread the original configuration file, reapply original command-line overrides,
+and restart all connections and L2 group ports in the same process.
+This works in foreground and background mode and retains the same PID.
+Relative configuration paths remain relative to the original launch directory.
+Without a configuration file, the original CLI settings are reused.
+.IP
+Validation occurs before stopping connections.
+Invalid or unreadable configuration is logged and rejected, leaving the current
+connections running.
+After validation, owned network resources are cleaned up and recreated.
+If initialization of the new resources fails, the process exits with an error
+after cleanup; there is no rollback to the previous configuration.
+.IP
+Restart briefly interrupts connectivity and clears learned mappings and DHCP
+leases; existing guest sessions may not survive.
 .SH EXIT STATUS
 .TP
 .B 0
-Successful help display or normal shutdown.
+Successful help display, normal foreground shutdown, or successful background
+startup.
 .TP
 .B 1
 Invalid configuration or a fatal startup or runtime error.
@@ -483,6 +658,9 @@ The program itself does not load this file implicitly.
 .TP
 .I /usr/share/doc/bridgeanything/examples/lab.conf
 Example configuration provided by the Debian package.
+.TP
+.I /usr/share/doc/bridgeanything/examples/switch.yaml
+Managed VLAN switch/router example.
 .SH AUTHOR
 Marcin Kwiatkowski <marcin@kwiatkowski.info.pl>
 .SH SEE ALSO

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -28,9 +29,13 @@ bool valid_ifname(const std::string& name) {
 
 void print_usage(const char* program) {
     std::cout
-        << "Usage: " << program << " [--config FILE] [--section NAME] [--mode wifi-l2|ethernet|nat|routed]"
+        << "Usage: " << program << " [--daemon] [--config FILE] [--section NAME] [--mode wifi-l2|ethernet|nat|routed]"
         << " [--uplink IFACE] [--tap IFACE ...] [--bridge BRIDGE] [--tap-owner UID]\n"
         << "  --config   Load settings from a config file (CLI options override it)\n"
+        << "  --daemon   Run in the background, log to syslog, and print the daemon PID\n"
+        << "  --managed-config FILE.yaml  Managed VLAN switch/router (exclusive with legacy options)\n"
+        << "  --api-socket PATH           Local REST/JSON socket (default: /run/bridgeanything.sock)\n"
+        << "  SIGUSR1    Reload configuration: restart legacy bridges or reconcile managed state\n"
         << "  --section  Apply CLI overrides to a named bridge section; all sections run\n"
         << "  wifi-l2    MAC/IPv4 translation for a Wi-Fi client interface\n"
         << "  ethernet   Transparent Ethernet frame switching\n"
@@ -255,40 +260,8 @@ Options make_options(RawOptions raw) {
     return options;
 }
 
-}  // namespace
-
-std::vector<Options> parse_options(int argc, char** argv) {
-    RawOptions cli;
-    std::optional<std::string> config_path;
-    std::optional<std::string> selected_section;
-    bool has_overrides = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        auto value = [&]() -> std::string {
-            if (++i >= argc) throw std::runtime_error("missing value after " + arg);
-            return argv[i];
-        };
-        if (arg == "--help" || arg == "-h") {
-            print_usage(argv[0]);
-            std::exit(0);
-        } else if (arg == "--config") {
-            if (config_path) throw std::runtime_error("--config may only be specified once");
-            config_path = value();
-        } else if (arg == "--section") {
-            if (selected_section) throw std::runtime_error("--section may only be specified once");
-            selected_section = value();
-        } else if (arg == "--mode" || arg == "--uplink" || arg == "--bridge" ||
-                   arg == "--tap" || arg == "--nat-network" || arg == "--nat-dns" ||
-                   arg == "--routed-network" || arg == "--routed-dns" ||
-                   arg == "--routed-dhcp" || arg == "--host-connectivity" ||
-                   arg == "--tap-owner") {
-            set_raw_option(cli, std::string_view(arg).substr(2), value(), false);
-            has_overrides = true;
-        } else {
-            throw std::runtime_error("unknown option: " + arg);
-        }
-    }
-    ConfigFile config = config_path ? read_config(*config_path) : ConfigFile{};
+std::vector<Options> make_bridge_options(ConfigFile config, RawOptions cli,
+    const std::optional<std::string>& selected_section, bool has_overrides) {
     std::vector<Options> result;
     if (config.sections.empty()) {
         if (selected_section) throw std::runtime_error("--section requires named bridge sections");
@@ -342,6 +315,68 @@ std::vector<Options> parse_options(int argc, char** argv) {
         }
     }
     return result;
+}
+
+}  // namespace
+
+ProgramOptions parse_options(int argc, char** argv) {
+    ProgramOptions program;
+    RawOptions cli;
+    std::optional<std::string> config_path;
+    std::optional<std::string> selected_section;
+    bool has_overrides = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto value = [&]() -> std::string {
+            if (++i >= argc) throw std::runtime_error("missing value after " + arg);
+            return argv[i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            std::exit(0);
+        } else if (arg == "--daemon") {
+            if (program.daemon) throw std::runtime_error("--daemon may only be specified once");
+            program.daemon = true;
+        } else if (arg == "--config") {
+            if (config_path) throw std::runtime_error("--config may only be specified once");
+            config_path = std::filesystem::absolute(value()).string();
+        } else if (arg == "--managed-config" || arg == "--api-socket") {
+            auto& target = arg == "--managed-config" ? program.managed_config : program.api_socket;
+            if (target) throw std::runtime_error(arg + " may only be specified once");
+            const auto path = value();
+            if (path.empty()) throw std::runtime_error("empty path after " + arg);
+            target = std::filesystem::absolute(path).lexically_normal().string();
+        } else if (arg == "--section") {
+            if (selected_section) throw std::runtime_error("--section may only be specified once");
+            selected_section = value();
+        } else if (arg == "--mode" || arg == "--uplink" || arg == "--bridge" ||
+                   arg == "--tap" || arg == "--nat-network" || arg == "--nat-dns" ||
+                   arg == "--routed-network" || arg == "--routed-dns" ||
+                   arg == "--routed-dhcp" || arg == "--host-connectivity" ||
+                   arg == "--tap-owner") {
+            set_raw_option(cli, std::string_view(arg).substr(2), value(), false);
+            has_overrides = true;
+        } else {
+            throw std::runtime_error("unknown option: " + arg);
+        }
+    }
+    if (program.managed_config) {
+        if (config_path || selected_section || has_overrides) {
+            throw std::runtime_error("--managed-config cannot be combined with legacy bridge options");
+        }
+        if (!program.api_socket) program.api_socket = "/run/bridgeanything.sock";
+        if (program.managed_config == program.api_socket) {
+            throw std::runtime_error("configuration and API socket paths must differ");
+        }
+        return program;
+    }
+    if (program.api_socket) throw std::runtime_error("--api-socket requires --managed-config");
+    program.reload = [config_path, selected_section, cli, has_overrides]() {
+        return make_bridge_options(config_path ? read_config(*config_path) : ConfigFile{},
+                                    cli, selected_section, has_overrides);
+    };
+    program.bridges = program.reload();
+    return program;
 }
 
 }  // namespace bridgeanything::app

@@ -1,7 +1,8 @@
 # BridgeAnything
 
-BridgeAnything is a Linux C++20 packet forwarder for QEMU TAP interfaces. It has
-four modes:
+BridgeAnything is a Linux C++20 packet forwarder for QEMU, GNS3, and LXC guests,
+with an optional API-controlled Linux VLAN switch/router. Its legacy forwarder
+has four modes:
 
 * `wifi-l2`: MAC translation for an uplink in Wi-Fi station mode. Guests use the
   upstream LAN's DHCP server; the daemon learns IPv4/ARP mappings and rewrites
@@ -23,8 +24,9 @@ configure NetworkManager or modify the uplink's addresses.
 
 ## Build
 
-Requirements: Linux, CMake 3.20+, a C++20 compiler, pkg-config, and libnftables
-development headers and library (e.g. `libnftables-dev` on Debian/Ubuntu).
+Requirements: Linux, CMake 3.20+, a C++20 compiler, pkg-config, libnftables,
+yaml-cpp, and nlohmann-json development files (`libnftables-dev`,
+`libyaml-cpp-dev`, and `nlohmann-json3-dev` on Debian/Ubuntu).
 The daemon does not require the `ip` or `nft` executables. The optional
 namespace integration test uses both to set up and inspect its isolated network.
 
@@ -45,7 +47,8 @@ contains the installed `bridgeanything` binary; otherwise adjust the unit.
 The implementation is organized under `src/`: `options` handles configuration,
 `linux_network` manages Linux network resources, `protocol` handles DHCP/ARP,
 `bridge_daemon` forwards traffic for one connection, and `bridge_manager`
-coordinates connections and L2 groups. Headers are in `include/`.
+coordinates connections and L2 groups. `daemon_process` handles background
+operation and syslog output. Headers are in `include/`.
 
 ## Debian and Ubuntu package
 
@@ -53,7 +56,7 @@ Install the build dependencies and build a native Debian package:
 
 ```sh
 sudo apt install build-essential cmake debhelper libnftables-dev pkgconf \
-  python3 iproute2 nftables util-linux
+  libyaml-cpp-dev nlohmann-json3-dev python3 iproute2 nftables util-linux
 dpkg-buildpackage -us -uc -b
 sudo apt install ../bridgeanything_0.1.0_$(dpkg --print-architecture).deb
 ```
@@ -79,6 +82,138 @@ Marcin Kwiatkowski <marcin@kwiatkowski.info.pl>
 BridgeAnything is licensed under GPL-2.0-only; see [LICENSE](LICENSE).
 
 ## Configuration and systemd service
+
+### Managed VLAN switch/router and API
+
+This is a separate opt-in mode; legacy INI files and forwarding modes remain
+unchanged. It uses kernel Linux bridges, persistent TAPs, 802.1Q filtering,
+IPv4 VLAN interfaces (SVIs), static routes, and an nftables allow-list.
+No BGP/OSPF, IPv6 routing, DHCP, or NAT is provided by this mode.
+
+Copy and adapt [the example](debian/examples/switch.yaml), then start:
+
+```sh
+sudo bridgeanything --managed-config /etc/bridgeanything/switch.yaml \
+  --api-socket /run/bridgeanything.sock
+# Add --daemon for background operation. Omit it under systemd.
+```
+
+The configuration must already exist as a regular file, not a symlink.
+Use an administrator-owned directory, protected against writes by other users;
+the daemon needs permission to replace files within it. Successful API updates
+rewrite the YAML atomically, retaining its owner/group and setting mode `0600`.
+Comments and original formatting are not retained. A managed systemd instance
+needs an `ExecStart` override using these flags instead of the supplied INI
+template command; the existing SIGUSR1 `ExecReload` remains suitable.
+
+YAML schema (all lists default to empty):
+
+| Field | Resource fields |
+| --- | --- |
+| `version` | Required integer `1` |
+| `revision` | Nonnegative revision; defaults to `0`, maintained by the API |
+| `routing` | Boolean; defaults to `false` |
+| `bridges` | `name`, optional `stp` (default `true`) |
+| `taps` | `name`, optional `owner_uid` for the guest process |
+| `ports` | `interface`, `bridge`, optional `pvid` (default `0`), `tagged_vlans` (default `[]`) |
+| `vlans` | `name`, `bridge`, VLAN `id`, optional IPv4 gateway `address` in host CIDR notation |
+| `routes` | Network CIDR `destination`, owned VLAN `interface`, optional on-link IPv4 `gateway` |
+| `policies` | Directed allow rule: owned VLAN names `from`, `to` |
+
+Bridge VLAN filtering is always enabled, with default PVID `0`. A port needs
+a PVID or tagged membership. `pvid: 10` gives VLAN 10 native/untagged egress;
+`tagged_vlans: [10, 20]` with PVID 0 gives a tagged-only trunk. Combine a PVID
+and different tagged IDs for a hybrid port. IDs are 1..4094. VLAN membership
+does not require an SVI; add `vlans` only when the host/router needs access.
+Gateway subnets must not overlap. STP may delay forwarding while it converges;
+disable it only for known loop-free topologies.
+
+Owned bridge/TAP/VLAN names must not already exist. Other interfaces, including
+LXC host veths, QEMU TAPs and GNS3 links, may be explicitly listed in `ports`;
+they must exist and not already be enslaved to a bridge. Existing links retain
+their administrative state and addresses: bring them up through their owning
+tool. Do not attach the host's management interface without planning the
+address/route migration. Removed external ports are detached, never deleted.
+Remove their port configuration before QEMU/LXC or another owner deletes them.
+Only this daemon should change owned resources. Ifindices are checked before
+removal; moved/replaced links and bridges with unknown external ports are not
+silently deleted.
+
+With `routing: true`, namespace-wide IPv4 forwarding is enabled and its prior
+value restored when no longer needed. Coordinate this with other routing/NAT
+services: do not run independent forwarding-state managers in one namespace.
+Forwarding involving an SVI is denied unless a directed policy permits it;
+add both `A -> B` and `B -> A` for bidirectional traffic, including replies.
+Policies permit IPv4 only; managed-SVI IPv6 forwarding remains denied.
+Other host firewalls can still deny permitted traffic. Host input/output
+(including gateway addresses) is not restricted by these forwarding rules.
+Guests need static addresses and the appropriate SVI as their default gateway.
+
+The local REST/JSON API listens only on a Unix socket, mode `0600`, accessible
+to the daemon's UID (normally root). There is no TCP listener. An existing
+socket path is never overwritten. Requests and persisted YAML are limited to
+256 KiB; HTTP headers to 8 KiB, nesting to 16 levels, clients to 16, and each
+request/response phase to 10 seconds. Only Content-Length framing is accepted;
+chunking, pipelining and persistent connections are unsupported.
+
+| Method / endpoint | Body / behavior |
+| --- | --- |
+| `GET /v1/state` | Returns normalized desired configuration and `ETag: "REVISION"` |
+| `PUT /v1/state` | Replaces the entire configuration |
+| `POST /v1/bridges`, `/taps`, `/ports`, `/vlans`, `/routes`, `/policies` | Adds one resource object |
+| `DELETE` on those collections | Removes one resource identified by JSON fields below |
+
+Each collection path above starts with `/v1/`. DELETE accepts only `name`
+for bridges/TAPs/VLANs, `interface` for ports, `destination` for routes, or
+`from` and `to` for policies. Removal of a referenced resource is rejected;
+use a full-state PUT to remove dependents together. Successful writes return
+the full configuration with an incremented revision. Every write requires
+`Content-Type: application/json` and an exact quoted `If-Match` revision.
+Missing revisions return 428, stale revisions 412, invalid bodies 400,
+resource/kernel conflicts 409, and persistence failures 500, with JSON
+`{"error":"..."}` bodies. Unknown endpoints/resources return 404.
+
+```sh
+sudo curl --unix-socket /run/bridgeanything.sock http://localhost/v1/state
+
+# Use the revision returned by GET, not a hard-coded value in automation.
+sudo curl --unix-socket /run/bridgeanything.sock \
+  -X POST http://localhost/v1/policies \
+  -H 'Content-Type: application/json' -H 'If-Match: "0"' \
+  -d '{"from":"sw0.10","to":"sw0.20"}'
+
+sudo curl --unix-socket /run/bridgeanything.sock \
+  -X DELETE http://localhost/v1/policies \
+  -H 'Content-Type: application/json' -H 'If-Match: "1"' \
+  -d '{"from":"sw0.10","to":"sw0.20"}'
+```
+
+Updates reconcile changed resources without restarting unaffected links.
+Restrictive nftables rules are staged during the update, so routed traffic
+can be briefly interrupted. Kernel reconfiguration is not globally atomic.
+Failed updates roll back running state; failed persistence also rolls back
+runtime and, if replacement already occurred, the YAML. A rollback failure
+is fatal and explicitly logged. SIGUSR1 reads edited YAML and applies it
+through the same transaction, assigning the next revision. Invalid edits
+leave running state unchanged but remain on disk until corrected. API writes
+replace the file, so coordinate manual edits with API clients.
+
+SIGTERM/SIGINT remove owned resources and restore external port attachment
+to its original unenslaved state. YAML remains for the next start. SIGKILL,
+power loss or external resource changes can leave interfaces/firewall tables;
+there is no automatic crash adoption. Inspect and remove only confirmed
+orphan resources before restarting; the daemon refuses ambiguous ownership.
+Its firewall table is named `ba_switch_PID`.
+
+To combine managed VLANs with Wi-Fi translation, run a separate legacy
+forwarder in **direct TAP mode**, for example `--mode wifi-l2 --uplink wlo1
+--tap wifi0`, then explicitly attach that existing `wifi0` as a managed
+VLAN port through the API. Keep guest TAPs separate. Stop the managed switch
+before its external TAP owner. The Wi-Fi interface itself is not a Linux
+bridge port. This preserves the existing QEMU/GNS3/LXC Wi-Fi path; managed
+mode by itself is a kernel switch, not Wi-Fi MAC translation.
+
+### Legacy INI configuration
 
 The daemon can load an explicitly specified INI-style file:
 
@@ -110,7 +245,8 @@ Command-line options override file values regardless of their position relative
 to `--config`; any command-line `--tap` options replace the entire file TAP
 list. Values not overridden remain in effect and the combined configuration
 must satisfy the normal mode and bridge restrictions. There is no implicit
-configuration file or automatic reload.
+configuration file or automatic reload. Send SIGUSR1 to explicitly reread the
+file and restart all bridges; the original CLI overrides remain in effect.
 
 ### Multiple Linux bridges
 
@@ -182,6 +318,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now bridgeanything@lab.service
 sudo systemctl status bridgeanything@lab.service
 journalctl -u bridgeanything@lab.service
+sudo systemctl reload bridgeanything@lab.service
 sudo systemctl stop bridgeanything@lab.service
 ```
 
@@ -189,8 +326,50 @@ The service restarts on failure. `network-online.target` does not create a GNS3
 bridge or guarantee that a particular Wi-Fi connection is ready; configure
 those dependencies separately. The unit uses `Type=exec`, so systemd considers
 the process started after `exec`, not after network initialization. The process
-handles SIGTERM for normal cleanup. Use systemd for background operation rather
-than running a double-fork daemon.
+handles SIGTERM for normal cleanup. Do not use `--daemon` with this unit.
+`systemctl reload` sends SIGUSR1; it returns after sending the signal, not after
+the restart finishes. Check the journal for completion or errors.
+
+### Standalone background operation and restart
+
+Without systemd, use the process-wide CLI flag `--daemon`:
+
+```sh
+sudo bridgeanything --daemon --config /etc/bridgeanything/lab.conf
+```
+
+The daemon double-forks, detaches from the terminal, changes its working
+directory to `/`, sets umask `027`, closes inherited descriptors, and redirects
+standard input/output/error to `/dev/null`. Runtime messages go to syslog under
+the identifier `bridgeanything` and facility `daemon`; on journald systems,
+use `journalctl -t bridgeanything`.
+
+The launching command waits for all bridges to initialize. It prints
+`bridgeanything daemon started: pid=PID` and returns status 0 on success, or
+reports a startup error to the terminal with status 1. Later errors are logged
+to syslog and cannot change the launcher's exit status. No PID file or automatic
+restart is provided; systemd is recommended for supervision. `--daemon` is not
+a configuration-file key, and foreground operation remains the default.
+
+After editing the configuration, restart in place using the reported PID:
+
+```sh
+sudo kill -USR1 PID
+```
+
+SIGUSR1 works in both foreground and background mode and retains the same PID.
+The daemon rereads the original configuration path (including relative paths)
+and reapplies the original CLI overrides. Without `--config`, it restarts using
+the original CLI settings. Configuration validation happens before shutdown:
+an invalid or unreadable file is rejected with a log message, leaving existing
+bridges running. Once accepted, all connections and group ports are stopped,
+owned network resources are cleaned up, and the new configuration is started.
+If new resources cannot be initialized, the process exits with an error after
+cleanup; it does not roll back to the previous configuration.
+
+Restart briefly interrupts guest connectivity and resets learned mappings and
+DHCP leases. Do not assume existing guest sessions survive. Use
+`sudo kill -TERM PID` to stop with normal cleanup.
 
 ## QEMU
 

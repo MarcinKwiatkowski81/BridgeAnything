@@ -1,0 +1,29 @@
+# Managed kernel switch. Change names before using on an existing host.
+version: 1
+revision: 0
+routing: true
+bridges:
+  - name: sw0
+    stp: true
+taps:
+  - name: vm10
+  - name: vm20
+ports:
+  - interface: vm10
+    bridge: sw0
+    pvid: 10
+  - interface: vm20
+    bridge: sw0
+    pvid: 20
+vlans:
+  - name: sw0.10
+    bridge: sw0
+    id: 10
+    address: 10.10.0.1/24
+  - name: sw0.20
+    bridge: sw0
+    id: 20
+    address: 10.20.0.1/24
+routes: []
+# Directional allow-list; add both directions for bidirectional communication.
+policies: []
